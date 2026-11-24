@@ -222,6 +222,13 @@ check("C3 IC guardado",
       f.get("pm_fci_lo_pm25") == 1.05 and f.get("pm_fci_hi_pm25") == 1.42, str(f))
 check("C4 pairs guardado", f.get("pm_pairs_pm25") == 46.0, str(f))
 check("C5 tag basis", tg.get("basis") == "euskadi", str(tg))
+check("C5b sin mac, el factor se guarda como de la ZONA",
+      tg.get("mac") == "zona", str(tg))
+escrito.clear()
+app._save_pm_factor_history("ezt", datos, basis="euskadi", mac="EZTAAA111")
+check("C5c con mac, como de ESE sensor (1.6.0: antes iba a la serie de zona)",
+      escrito["puntos"][0]["tags"].get("mac") == "EZTAAA111",
+      str(escrito["puntos"][0]["tags"]))
 
 datos_viejo = app.pm_corrections({"pm25": dict(sin_med)}, basis="euskadi")
 escrito.clear()
@@ -261,7 +268,8 @@ class _InfluxDrift:
                                     "pm25__med": "pm_factor_med_pm25"}.get(k, k))
             return _ResultSet([(("pm_factor_history", None),
                                 [{"fieldKey": k} for k in sorted(claves)])])
-        return _ResultSet([(("pm_factor_history", {"basis": "euskadi"}),
+        return _ResultSet([(("pm_factor_history",
+                             {"basis": "euskadi", "mac": "zona"}),
                             list(self.dias))])
     def close(self): pass
 

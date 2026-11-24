@@ -53,6 +53,7 @@ import publisher
 import euskadi
 import openaq
 import eea
+import geoscf
 import acustica
 import narrador
 
@@ -690,15 +691,20 @@ def _mediana_simple(xs):
     return s[k // 2] if k % 2 else (s[k // 2 - 1] + s[k // 2]) / 2.0
 
 # ── W-UDDR: deriva del factor de corrección (regla α-de-W) ───────────────────
-def detect_factor_drift(geo3):
-    """
-    Lee pm_factor_history (que hasta ahora solo se escribía), agrega por día y
-    aplica la regla α-de-W de la tesis: hay deriva si al menos DRIFT_ALPHA de los
-    DRIFT_W días recientes caen fuera de la banda del historial anterior.
+# Lectura del historial de factores compartida por el analisis de zona y los
+# de cada sensor del mismo ciclo de publicacion: una consulta por zona y no
+# una por sensor. El historial es diario; 10 minutos de cache no cambian nada.
+_DRIFT_CACHE = {}
+DRIFT_CACHE_TTL = int(os.getenv("DRIFT_CACHE_TTL", "600"))
 
-    factor = referencia / sensor. Si el factor SUBE, el sensor lee cada vez más
-    bajo respecto a la cabina: óptica sucia o sensor envejecido. Si BAJA, lee
-    cada vez más alto.
+
+def _drift_lee(geo3):
+    """
+    Lee pm_factor_history de la zona agrupado por DIA, BASE y SENSOR:
+    {"quiero": [metricas], "por_mac": {mac: {base: [puntos diarios]}}}.
+    'zona' es el analisis de zona; los puntos sin etiqueta de sensor
+    (anteriores a la 1.6.0: zona y sensores mezclados) van a 'sin_etiqueta'
+    y no se juzgan nunca. None si no hay detector, campos o base de datos.
     """
     if not DRIFT_ENABLE:
         return None
@@ -739,28 +745,109 @@ def detect_factor_drift(geo3):
         # GROUP BY "basis": sin separar por base, la mediana diaria mezclaba el
         # factor derivado de CAMS con el derivado de la cabina y no significaba
         # nada. Los puntos antiguos no llevan el tag y quedan como mezcla.
+        # Y "mac" (1.6.0): el ciclo de publicacion analiza sensor a sensor y
+        # cada analisis guardaba su factor en la serie de la ZONA; la mediana
+        # diaria era la del "sensor tipico de ese dia" y una deriva de un
+        # sensor se diluia entre los demas.
         res = c.query(f'SELECT {sel} FROM "pm_factor_history" '
                       f'WHERE "geo3"=\'{geo3}\' '
                       f'AND time > now() - {DRIFT_HIST_DAYS}d '
-                      f'GROUP BY "basis",time(1d) fill(none)')
+                      f'GROUP BY "basis","mac",time(1d) fill(none)')
         c.close()
     except Exception as e:
         log.debug("drift: no pude leer pm_factor_history de %s: %s", geo3, e)
         return None
 
-    por_base = {}
+    por_mac = {}
     for (_, tags), pts in res.items():
-        b = ((tags or {}).get("basis") or "").strip()
-        por_base.setdefault(b or "mezcla_antigua", []).extend(list(pts))
+        t = tags or {}
+        b = (t.get("basis") or "").strip() or "mezcla_antigua"
+        mk = (t.get("mac") or "").strip() or "sin_etiqueta"
+        por_mac.setdefault(mk, {}).setdefault(b, []).extend(list(pts))
+    return {"quiero": quiero, "por_mac": por_mac}
+
+
+def _drift_lee_cacheado(geo3):
+    ahora = time.time()
+    hit = _DRIFT_CACHE.get(geo3)
+    if hit and ahora - hit[0] < DRIFT_CACHE_TTL:
+        return hit[1]
+    leido = _drift_lee(geo3)
+    _DRIFT_CACHE[geo3] = (ahora, leido)
+    return leido
+
+
+def detect_factor_drift(geo3, mac=None, _leido=None):
+    """
+    Lee pm_factor_history (que hasta ahora solo se escribía), agrega por día y
+    aplica la regla α-de-W de la tesis: hay deriva si al menos DRIFT_ALPHA de los
+    DRIFT_W días recientes caen fuera de la banda del historial anterior.
+
+    factor = referencia / sensor. Si el factor SUBE, el sensor lee cada vez más
+    bajo respecto a la cabina: óptica sucia o sensor envejecido. Si BAJA, lee
+    cada vez más alto.
+
+    Sin 'mac', la serie de la ZONA; con 'mac', la de ESE sensor (1.6.0: antes
+    las dos iban mezcladas en una). '_leido' reutiliza una lectura ya hecha
+    (_drift_lee), para juzgar varios sensores con una sola consulta.
+    """
+    if not DRIFT_ENABLE:
+        return None
+    leido = _leido if _leido is not None else _drift_lee(geo3)
+    if not leido:
+        return None
+    clave = mac or "zona"
+    por_base = (leido.get("por_mac") or {}).get(clave) or {}
+    viejos = max((len(v) for v in ((leido.get("por_mac") or {})
+                                    .get("sin_etiqueta") or {}).values()),
+                 default=0)
+    if not por_base:
+        if viejos and mac is None:
+            return {"basis": None, "mac": clave, "metrics": {},
+                    "sin_etiqueta_sensor_dias": viejos,
+                    "note": ("los %d días de historial anteriores a la 1.6.0 "
+                             "mezclan el factor de la zona con el de cada "
+                             "sensor y no se juzgan. La serie de la zona y la "
+                             "de cada sensor van separadas desde ahora; el "
+                             "primer veredicto llega con %d días."
+                             % (viejos, DRIFT_MIN_DAYS))}
+        return None
+    r = _drift_evalua(por_base, leido["quiero"])
+    if r is not None:
+        r["mac"] = clave
+        if viejos and mac is None:
+            r["sin_etiqueta_sensor_dias"] = viejos
+    return r
+
+
+def _drift_evalua(por_base, quiero):
+    """Regla alfa-de-W sobre las series diarias de UNA zona o UN sensor."""
     if not por_base:
         return None
     # se juzga la base oficial si existe; CAMS solo como respaldo. Nunca la
     # mezcla antigua (anterior al tag): esos puntos no se pueden atribuir.
-    oficiales = [b for b in por_base if b not in ("cams", "mezcla_antigua")]
+    # Desde la 1.6.0 hay DOS bases de modelo: 'cams' (pedido en el centro de
+    # la celda geo3, hasta 62 km de los sensores) y 'cams_sensores' (pedido
+    # donde estan). Son referencias distintas y no se mezclan, igual que no
+    # se mezclan CAMS y cabina (caso 8b): se juzga la nueva en cuanto tiene
+    # DRIFT_MIN_DAYS dias, y hasta entonces la antigua, avisandolo.
+    modelos = [b for b in por_base if b.startswith("cams")]
+    oficiales = [b for b in por_base
+                 if b not in modelos and b != "mezcla_antigua"]
+    nota_base = ""
     if oficiales:
         base_usada = sorted(oficiales, key=lambda b: -len(por_base[b]))[0]
-    elif "cams" in por_base:
-        base_usada = "cams"
+    elif modelos:
+        nuevos = len(por_base.get("cams_sensores") or [])
+        if nuevos >= DRIFT_MIN_DAYS or "cams" not in por_base:
+            base_usada = "cams_sensores" if nuevos else modelos[0]
+        else:
+            base_usada = "cams"
+            if nuevos:
+                nota_base = (" Juzga todavia CAMS pedido en el centro de la "
+                             "celda geo3: la serie pedida en los sensores "
+                             "lleva %d de %d dias y no se mezclan."
+                             % (nuevos, DRIFT_MIN_DAYS))
     else:
         return {"basis": "mezcla_antigua",
                 "bases_available": {k: len(v) for k, v in por_base.items()},
@@ -944,9 +1031,40 @@ def detect_factor_drift(geo3):
                  + ("el modelo CAMS (esta zona no tiene cabina a menos de "
                     "25 km), así que mide la deriva frente a un modelo, no "
                     "frente a una medida"
-                    if base_usada == "cams"
-                    else f"la referencia oficial ({base_usada})")),
+                    + (", pedido donde están los sensores"
+                       if base_usada == "cams_sensores" else
+                       ", pedido en el centro de la celda geo3")
+                    if base_usada.startswith("cams")
+                    else f"la referencia oficial ({base_usada})")
+                 + nota_base),
     }
+
+
+
+def drift_sensores(geo3, _leido=None):
+    """
+    Deriva de cada sensor de la zona con historial propio, con una sola
+    lectura. Resumen compacto por sensor y metrica; el detalle completo,
+    en /drift/<geo3>?mac=<mac>.
+    """
+    leido = _leido if _leido is not None else _drift_lee(geo3)
+    if not leido:
+        return {}
+    out = {}
+    for mk in sorted(leido.get("por_mac") or {}):
+        if mk in ("zona", "sin_etiqueta"):
+            continue
+        d = detect_factor_drift(geo3, mac=mk, _leido=leido)
+        if not d:
+            continue
+        out[mk] = {"basis": d.get("basis"),
+                   "metrics": {m: {k: v.get(k) for k in
+                                   ("status", "days", "baseline_factor",
+                                    "recent_factor", "change_pct",
+                                    "direction") if v.get(k) is not None}
+                               for m, v in (d.get("metrics") or {}).items()}}
+    return out
+
 
 # alertas del ciclo anterior, por zona/sensor: es la fuente de prev_alerts
 # que la histeresis necesitaba y que no existia en ningun sitio
@@ -1119,12 +1237,16 @@ def detect_alerts(stats_by_metric, confidence=None, prev_alerts=None,
 # ── Clima Open-Meteo (con caché en memoria) ─────────────────────────────────
 _weather_cache = {}
 
-def fetch_weather(geo3):
+def fetch_weather(geo3, lat=None, lon=None):
+    # Sin lat/lon, el centro de la celda geo3, como siempre. Con ellos, ese
+    # punto: /punto-debug compara los dos (ver fetch_reference).
     now = time.time()
-    hit = _weather_cache.get(geo3)
+    if lat is None or lon is None:
+        lat, lon = geohash_center(geo3)
+    ck = (geo3, round(lat, 3), round(lon, 3))
+    hit = _weather_cache.get(ck)
     if hit and now - hit[0] < WEATHER_CACHE_TTL:
         return hit[1]
-    lat, lon = geohash_center(geo3)
     params = {
         "latitude": round(lat, 4), "longitude": round(lon, 4),
         "hourly": ("temperature_2m,relative_humidity_2m,precipitation,"
@@ -1184,7 +1306,7 @@ def fetch_weather(geo3):
             "precip_prob_max_pct": int(max(fc_prob)) if fc_prob else None,
         },
     }
-    _weather_cache[geo3] = (now, w)
+    _weather_cache[ck] = (now, w)
     return w
 
 def wind_dir_text(deg):
@@ -1241,18 +1363,68 @@ SAT_VARS = {"pm25": "pm2_5", "pm10": "pm10", "so2": "sulphur_dioxide",
             "no2": "nitrogen_dioxide", "o3": "ozone"}
 _sat_cache = {}
 
-def fetch_reference(geo3, hours):
+# ── Dónde se piden CAMS, la meteo y el viento ───────────────────────────────
+# Hasta la 1.6.0, en el centro de la celda geo3: la celda mide ~156 km y su
+# centro caía a 62 km de Barakaldo (al otro lado de la divisoria), a 43 de
+# Bogotá y a 18 de Cali. Medido con /punto-debug el 24-nov-2026: en ezt,
+# CAMS en los sensores casa con las cabinas (NO2 x1,00, PM2.5 x1,03) y en el
+# centro no (x0,12 y x0,47); el sesgo del sensor contra CAMS salía con el
+# signo cambiado (+109 % en vez de -24 %) y la rosa usaba otro viento (sector
+# dominante O en vez de SE). Ahora se piden donde está la cadena oficial: en
+# el centroide de los sensores, o en el propio sensor al analizar uno.
+#   REF_POINT_MODE=celda  vuelve al comportamiento anterior (para comparar).
+#   REF_POINT_GRID_DEG    redondea el punto a una rejilla (0,05° ~ 5 km): los
+#                         sensores cercanos comparten caché y el ciclo de
+#                         publicación, que analiza sensor a sensor, no
+#                         multiplica las llamadas a Open-Meteo. CAMS Europa
+#                         tiene 0,1°: medio paso no cambia la celda útil.
+REF_POINT_MODE = os.getenv("REF_POINT_MODE", "sensores").strip().lower()
+REF_POINT_GRID_DEG = float(os.getenv("REF_POINT_GRID_DEG", "0.05"))
+
+
+def _cams_basis():
+    """
+    Base con la que se guarda el factor de PM contra CAMS: distinta para cada
+    punto, para que el detector de deriva no mezcle las dos referencias. Es
+    función y no constante: se mira el modo vigente, no el del arranque.
+    """
+    return "cams" if REF_POINT_MODE == "celda" else "cams_sensores"
+
+
+def _punto_ref(geo3, mac=None):
+    """
+    (lat, lon) donde pedir CAMS, la meteo y el viento para esta zona, o
+    para el sensor 'mac'. Con REF_POINT_MODE=celda, el centro de la celda
+    geo3 como antes. Sin posición publicada, también el centro de la celda.
+    """
+    if REF_POINT_MODE == "celda":
+        return geohash_center(geo3)
+    lat, lon, _n = zone_sensor_center(geo3, mac=mac)
+    if lat is None or lon is None:
+        return geohash_center(geo3)
+    g = REF_POINT_GRID_DEG
+    if g > 0:
+        lat = round(round(lat / g) * g, 4)
+        lon = round(round(lon / g) * g, 4)
+    return lat, lon
+
+
+def fetch_reference(geo3, hours, lat=None, lon=None):
     """
     Serie horaria de referencia CAMS (modelo europeo 11 km, satelite+estaciones)
     en el centro del geohash. Incluye AOD (espesor optico de aerosoles).
     Devuelve dict: { var_sensor: {epoch_s: valor} , "aod": {...} }.
+
+    Con lat/lon se pide en ESE punto; sin ellos, en el centro de la celda
+    geo3. El analisis le pasa _punto_ref() (los sensores, desde la 1.6.0).
     """
     now = time.time()
-    key = (geo3, hours)
+    if lat is None or lon is None:
+        lat, lon = geohash_center(geo3)
+    key = (geo3, hours, round(lat, 3), round(lon, 3))
     hit = _sat_cache.get(key)
     if hit and now - hit[0] < SATCOMP_CACHE_TTL:
         return hit[1]
-    lat, lon = geohash_center(geo3)
     past_days = max(1, min(92, (hours // 24) + 1))
     hourly = ",".join(list(SAT_VARS.values()) + ["aerosol_optical_depth"])
     params = {"latitude": round(lat, 4), "longitude": round(lon, 4),
@@ -1941,19 +2113,22 @@ _wind_cache = {}
 ROSE_SECTORS = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
 ROSE_CALM_KMH = float(os.getenv("ROSE_CALM_KMH", "5"))
 
-def fetch_wind_series(geo3, hours):
+def fetch_wind_series(geo3, hours, lat=None, lon=None):
     """
     P1.1: Viento horario pasado usando la Historical Forecast API de Open-Meteo
     (inicializada con observaciones reales, más precisa que el pronóstico simple).
     También recoge precipitación y presión para correlación PM (P2.5).
     Devuelve {hora_epoch: (vel_kmh, dir_deg, precip_mm, pres_hpa)}.
+    Sin lat/lon, en el centro de la celda geo3 (como siempre); con ellos, en
+    ese punto (/punto-debug).
     """
-    key = (geo3, int(hours))
+    if lat is None or lon is None:
+        lat, lon = geohash_center(geo3)
+    key = (geo3, int(hours), round(lat, 3), round(lon, 3))
     now_t = time.time()
     hit = _wind_cache.get(key)
     if hit and now_t - hit[0] < WEATHER_CACHE_TTL:
         return hit[1]
-    lat, lon = geohash_center(geo3)
     past_days = min(7, max(2, int(hours / 24) + 1))
     params = {
         "latitude": round(lat, 4), "longitude": round(lon, 4),
@@ -1985,14 +2160,16 @@ def fetch_wind_series(geo3, hours):
     return out
 
 
-def pollution_rose(geo3, hours, series_clean, metrics=("pm25", "pm10")):
+def pollution_rose(geo3, hours, series_clean, metrics=("pm25", "pm10"),
+                   lat=None, lon=None):
     """
     Media de concentración por sector de viento (8 sectores + calma).
     Señala de dónde viene la contaminación. Solo métricas con confianza
-    razonable (PM); los gases no fiables no se incluyen.
+    razonable (PM); los gases no fiables no se incluyen. lat/lon: dónde se
+    pide el viento (por defecto, el centro de la celda geo3).
     """
     try:
-        wind = fetch_wind_series(geo3, hours)
+        wind = fetch_wind_series(geo3, hours, lat=lat, lon=lon)
     except requests.RequestException as e:
         log.warning("viento histórico no disponible para %s: %s", geo3, e)
         return None
@@ -2246,7 +2423,8 @@ def env_correlations(series_clean, wind_data):
 
 
 # ── P1.4: guardar factor PM en histórico semanalmente ─────────────────────────
-def _save_pm_factor_history(geo3, pm_corrections_data, basis="desconocida"):
+def _save_pm_factor_history(geo3, pm_corrections_data, basis="desconocida",
+                            mac=None):
     """
     P1.4: guarda el factor de corrección PM en la BD de análisis.
 
@@ -2268,6 +2446,12 @@ def _save_pm_factor_history(geo3, pm_corrections_data, basis="desconocida"):
                          juzgando la antigua.
       pm_fci_lo/hi_<m>   IC 95 % del estimador nuevo.
       pm_pairs_<m>       horas emparejadas de la ventana.
+
+    Tag 'mac' (1.6.0): 'zona' para el analisis de zona y la mac del sensor
+    para el de un sensor. El ciclo de publicacion analiza sensor a sensor y
+    todos escribian con los mismos tags que la zona: la mediana diaria era
+    la del sensor tipico del dia, cambiaba sola cuando un sensor se apagaba
+    y la deriva de UN sensor se diluia entre los demas.
     """
     if not pm_corrections_data:
         return
@@ -2298,7 +2482,8 @@ def _save_pm_factor_history(geo3, pm_corrections_data, basis="desconocida"):
             fields["geo3_tag"] = geo3
             c.write_points([{
                 "measurement": "pm_factor_history",
-                "tags": {"geo3": geo3, "basis": basis or "desconocida"},
+                "tags": {"geo3": geo3, "basis": basis or "desconocida",
+                         "mac": mac or "zona"},
                 "fields": fields,
             }])
         c.close()
@@ -2312,6 +2497,8 @@ def zone_statistics(geo3, hours, mac=None):
     if not raw:
         return None
     conversion = convert_gases(raw)  # ppm -> µg/m³ (CO -> mg/m³) con T,P reales
+    # CAMS, viento y rosa se piden aqui: en los sensores (ver _punto_ref)
+    plat, plon = _punto_ref(geo3, mac=mac)
     series_clean = {}
     cleaning = {}
     stats_by_metric = {}
@@ -2398,7 +2585,7 @@ def zone_statistics(geo3, hours, mac=None):
         result["hourly_profile"] = hourly_profile(series_clean)
     # P2.5: correlación con lluvia y presión
     try:
-        wind_data = fetch_wind_series(geo3, hours)
+        wind_data = fetch_wind_series(geo3, hours, lat=plat, lon=plon)
         result["env_correlations"] = env_correlations(series_clean, wind_data)
     except Exception as e:
         log.debug("env_correlations no disponible para %s: %s", geo3, e)
@@ -2406,9 +2593,11 @@ def zone_statistics(geo3, hours, mac=None):
     confidence = {}
     cams_ref = None
     off_ref = None
+    result["reference_point"] = {"lat": round(plat, 4), "lon": round(plon, 4),
+                                 "mode": REF_POINT_MODE}
     if SATCOMP_ENABLED:
         try:
-            ref = fetch_reference(geo3, hours)
+            ref = fetch_reference(geo3, hours, lat=plat, lon=plon)
             comp = compare_with_reference(series_clean, ref)
             if comp:
                 cams_ref = ref
@@ -2426,7 +2615,8 @@ def zone_statistics(geo3, hours, mac=None):
                             info["corrected_last"] = round(lv * info["factor"], 2)
                             info["raw_last"] = lv
                     result["pm_corrections"] = corr
-                    _save_pm_factor_history(geo3, corr, basis="cams")   # P1.4
+                    _save_pm_factor_history(geo3, corr, basis=_cams_basis(),
+                                            mac=mac)
         except Exception as e:
             log.warning("comparacion CAMS no disponible para %s: %s", geo3, e)
     # comparación con estaciones OFICIALES como 2ª referencia. Cadena:
@@ -2489,7 +2679,8 @@ def zone_statistics(geo3, hours, mac=None):
                                 entry["corrected_last"] = round(
                                     lv * info["factor"], 2)
                                 entry["raw_last"] = lv
-                        _save_pm_factor_history(geo3, corr_off, basis=prov)
+                        _save_pm_factor_history(geo3, corr_off, basis=prov,
+                                                mac=mac)
         except Exception as e:
             log.warning("comparacion oficial no disponible para %s: %s", geo3, e)
     # P1.2: corrección de PM por humedad — modelo lineal + fórmula Malm/EPA
@@ -2586,14 +2777,16 @@ def zone_statistics(geo3, hours, mac=None):
     # P2.3: episodios sostenidos — excluye métricas no_fiable (misma lógica
     # que las alertas, confidence ya calculada aquí)
     result["episodes"] = detect_episodes(series_clean, confidence)
-    # W-UDDR: deriva del factor de correccion sobre el historial diario
-    if mac is None:
-        try:
-            dr = detect_factor_drift(geo3)
-            if dr:
-                result["factor_drift"] = dr
-        except Exception as e:
-            log.debug("deriva de factor no disponible para %s: %s", geo3, e)
+    # W-UDDR: deriva del factor de correccion sobre el historial diario. De
+    # la zona sin 'mac' y de ESE sensor con 'mac' (1.6.0), con la lectura
+    # compartida por todo el ciclo: una consulta por zona, no por sensor.
+    try:
+        dr = detect_factor_drift(geo3, mac=mac,
+                                 _leido=_drift_lee_cacheado(geo3))
+        if dr:
+            result["factor_drift"] = dr
+    except Exception as e:
+        log.debug("deriva de factor no disponible para %s: %s", geo3, e)
     # Mejoras 1 y 3 (solo a nivel de ZONA, no por sensor individual)
     if mac is None:
         try:
@@ -2603,7 +2796,8 @@ def zone_statistics(geo3, hours, mac=None):
         except Exception as e:
             log.warning("validacion cruzada no disponible para %s: %s", geo3, e)
         try:
-            rose = pollution_rose(geo3, hours, series_clean)
+            rose = pollution_rose(geo3, hours, series_clean,
+                                  lat=plat, lon=plon)
             if rose:
                 result["pollution_rose"] = rose
         except Exception as e:
@@ -3515,7 +3709,7 @@ def analyze_zone_full(geo3, hours, mac=None, skip_weather=False):
     weather = None
     if not skip_weather:
         try:
-            weather = fetch_weather(geo3)
+            weather = fetch_weather(geo3, *_punto_ref(geo3, mac=mac))
         except Exception as e:
             log.warning("clima no disponible para %s: %s", geo3, e)
     if ANALYSIS_MODE == "rules":
@@ -3619,7 +3813,7 @@ def stats_endpoint(geo3):
 @app.route("/weather/<geo3>")
 def weather_endpoint(geo3):
     try:
-        w = fetch_weather(geo3)
+        w = fetch_weather(geo3, *_punto_ref(geo3))
         if not w:
             return jsonify({"error": "open-meteo sin datos"}), 502
         return jsonify(w)
@@ -3824,17 +4018,42 @@ def drift_endpoint(geo3=None):
     """
     Deriva del factor de corrección (regla α-de-W). Sin zona, recorre las
     activas. Lee pm_factor_history, que hasta ahora solo se escribía.
+
+    Por zona publica la serie de la ZONA y, en 'sensores', el resumen de
+    cada sensor con historial propio (1.6.0). ?mac=<mac> da el detalle
+    completo de un sensor.
     """
     try:
+        mac = request.args.get("mac") or None
         if geo3:
             zonas = [geo3]
         else:
             zonas = [z["geo3"] if isinstance(z, dict) else z
                      for z in (active_zones() or [])]
+        try:
+            nombres = _sensor_names()
+        except Exception:
+            nombres = {}
         out = {}
         for g in zonas:
-            d = detect_factor_drift(g)
-            if d:
+            leido = _drift_lee(g)
+            if mac:
+                d = detect_factor_drift(g, mac=mac, _leido=leido)
+                if d:
+                    d["name"] = nombres.get(mac)
+                    out[g] = d
+                continue
+            d = detect_factor_drift(g, _leido=leido)
+            sens = drift_sensores(g, _leido=leido)
+            for mk, v in sens.items():
+                v["name"] = nombres.get(mk, mk[-6:])
+            if d or sens:
+                d = d or {"mac": "zona", "metrics": {}}
+                d["sensores"] = sens
+                d["sensores_en_deriva"] = sorted(
+                    mk for mk, v in sens.items()
+                    if any(x.get("status") == "deriva"
+                           for x in v["metrics"].values()))
                 out[g] = d
         return jsonify({
             "enabled": DRIFT_ENABLE,
@@ -4027,6 +4246,330 @@ def eea_debug(geo3=None):
     except Exception as e:
         out["cotejo_error"] = str(e)
     return jsonify(out)
+
+@app.route("/geoscf-debug")
+@app.route("/geoscf-debug/<geo3>")
+def geoscf_debug(geo3=None):
+    """
+    Segundo modelo (NASA GEOS-CF v2) en el punto de la zona, o de un sensor
+    con ?mac=: eje de tiempo, celda, series, AOD por componente y un cotejo
+    contra las cabinas oficiales y contra CAMS pedido en el MISMO punto, con
+    cual de los dos modelos queda mas cerca de las cabinas en cada metrica.
+
+    SOLO LECTURA: no toca el analisis ni el historico. GEOS-CF se valido
+    con este endpoint el 24-nov-2026 y se descarto como referencia
+    (docs/VALIDACION.md, caso 11). Por defecto 7 dias: GEOS-CF llega con
+    ~36 h de retraso y el cotejo pide al menos 24 horas comunes.
+    """
+    geo3 = geo3 or _primera_zona_activa()
+    hours = int(request.args.get("hours", 168))
+    mac = request.args.get("mac") or None
+    lat, lon, nsens = zone_sensor_center(geo3, mac=mac)
+    if lat is None:
+        return jsonify({"error": f"sin posicion para la zona {geo3}"}), 404
+    out = geoscf.diagnose(lat, lon, hours=hours)
+    out.update({"zone": geo3, "hours": hours, "mac": mac,
+                "center": {"lat": round(lat, 4), "lon": round(lon, 4),
+                           "sensors_located": nsens}})
+    # donde pide CAMS el analisis de produccion (desde la 1.6.0, en los
+    # sensores redondeado a REF_POINT_GRID_DEG; con REF_POINT_MODE=celda, en
+    # el centro de la celda geo3 como antes)
+    try:
+        cla, clo = _punto_ref(geo3, mac=mac)
+        out["cams_produccion"] = {
+            "lat": round(cla, 4), "lon": round(clo, 4),
+            "modo": REF_POINT_MODE,
+            "dist_km": round(geoscf._haversine_km(lat, lon, cla, clo), 1)}
+    except Exception:
+        pass
+    if not geoscf.GEOSCF_ENABLED or "error_eje" in out \
+            or not any((out.get("series_horas") or {}).values()):
+        return jsonify(out)
+    # lo que diagnose() acaba de llenar, sin volver a la red (presupuesto 0 =
+    # solo cache): si el llenado quedo a medias, el cotejo va con lo que hay
+    try:
+        geos, _meta = geoscf.fetch_series(hours, lat=lat, lon=lon,
+                                          presupuesto=0)
+    except Exception as e:
+        out["error_series"] = str(e)
+        return jsonify(out)
+
+    oficial, cams, ref = None, None, {}
+    try:
+        off, _src, meta = fetch_official_any(geo3, hours, mac=mac)
+        if off:
+            oficial = off
+            out["oficial"] = {"provider": meta.get("provider"),
+                              "stations": meta.get("stations")}
+    except Exception as e:
+        out["oficial_error"] = str(e)
+    if SATCOMP_ENABLED:
+        try:
+            ref = fetch_reference(geo3, hours, lat=lat, lon=lon)
+            cams = {m: s for m, s in ref.items() if m != "aod" and s}
+            out["cams_punto"] = {"lat": round(lat, 4), "lon": round(lon, 4)}
+        except Exception as e:
+            out["cams_error"] = str(e)
+    out["cotejo"] = geoscf.cotejo(geos, oficial, cams)
+    # AOD total: la suma de componentes troposfericos de GEOS-CF frente al
+    # AOD de CAMS. Columna, no suelo: sirve para ver si los dos modelos
+    # ven el mismo episodio, no para calibrar.
+    try:
+        comp = geoscf.fetch_components(min(hours, 72), lat=lat, lon=lon,
+                                       presupuesto=0)
+        if comp and ref.get("aod"):
+            tot = {}
+            for s in comp.values():
+                for t, v in s.items():
+                    tot[t] = tot.get(t, 0.0) + v
+            r = geoscf.compara(tot, ref["aod"])
+            if r:
+                out["cotejo"]["contra_cams"]["aod"] = r
+    except Exception as e:
+        out["aod_error"] = str(e)
+    return jsonify(out)
+
+def _series_limpias_lectura(geo3, hours, mac=None):
+    """
+    Las MISMAS series limpias que zone_statistics (rango fisico, MAD con
+    rescate ESOD-WH contra el historico, interpolacion), pero SIN escribir:
+    zone_statistics graba cada ciclo en el historico ESOD y un endpoint de
+    diagnostico no debe alimentarlo. Asi las etiquetas que calcula
+    /punto-debug son las que publicaria el analisis.
+    """
+    raw = fetch_zone_series(geo3, hours, mac=mac)
+    if not raw:
+        return {}
+    convert_gases(raw)
+    hist = _esod_hist_load(geo3, mac)
+    out = {}
+    for m, (t, v) in raw.items():
+        if m not in METRICS:
+            continue
+        tc, vc, _info = clean_series(t, v, m, hist=hist)
+        if len(vc) >= 6 and float(np.std(vc)) >= 1e-9:
+            out[m] = (tc, vc)
+    return out
+
+
+def _dif_angular(a, b):
+    """Diferencia entre dos direcciones, en grados (0..180)."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _sector_dominante(rosa, m="pm25"):
+    """Sector de la rosa con la media mas alta (al menos 3 h), o None."""
+    sec = ((rosa or {}).get("sectors") or {}).get(m) or {}
+    cand = {k: d for k, d in sec.items() if k != "calma" and d["n"] >= 3}
+    if not cand:
+        return None
+    k = max(cand, key=lambda x: cand[x]["mean"])
+    return {"sector": k, "media": cand[k]["mean"], "horas": cand[k]["n"]}
+
+
+@app.route("/punto-debug")
+@app.route("/punto-debug/<geo3>")
+def punto_debug(geo3=None):
+    """
+    Cuanto cuesta pedir CAMS, la meteo y el viento en el CENTRO de la celda
+    geo3 (lo que hacia el analisis hasta la 1.6.0) en vez de donde estan los
+    sensores (lo que hace ahora, ver _punto_ref). La celda mide ~156 km: su
+    centro cae a 62 km de Barakaldo (ezt), a 43 km de Bogota (d2g) y a 18 km
+    de Cali (d29), lo destapo /geoscf-debug. 'sensores' es el punto que usa
+    produccion, ya redondeado a REF_POINT_GRID_DEG.
+
+    Pide todo en los dos sitios y mide, con las cabinas y con los propios
+    sensores como arbitros:
+      - CAMS frente a las cabinas en cada punto: cual se acerca mas;
+      - las etiquetas de confianza que publicaria el analisis con cada uno
+        (solo CAMS y finales, tras combinar con las cabinas) y cuales
+        cambiarian; y el factor de PM contra CAMS;
+      - el viento: cuanto difiere la direccion hora a hora y si cambia el
+        sector dominante de la rosa de PM2.5;
+      - la presion del modelo en cada punto frente a la que miden los
+        sensores (delata un desnivel).
+
+    SOLO LECTURA: no escribe en el historico ESOD, ni en el de factores, ni
+    en el de cabina. Fue la medida con la que se decidio el cambio
+    (docs/VALIDACION.md, caso 12); sigue sirviendo para zonas nuevas.
+    """
+    geo3 = geo3 or _primera_zona_activa()
+    hours = int(request.args.get("hours", 168))
+    mac = request.args.get("mac") or None
+    slat, slon, nsens = zone_sensor_center(geo3, mac=mac)
+    if slat is None:
+        return jsonify({"error": f"sin posicion para la zona {geo3}"}), 404
+    clat, clon = geohash_center(geo3)
+    # el punto de los sensores, tal como lo usa produccion (redondeado); si
+    # REF_POINT_MODE=celda, el centroide sin redondear, para seguir midiendo
+    plat, plon = (_punto_ref(geo3, mac=mac) if REF_POINT_MODE != "celda"
+                  else (slat, slon))
+    dist = round(geoscf._haversine_km(plat, plon, clat, clon), 1)
+    out = {"zone": geo3, "hours": hours, "mac": mac,
+           "modo_produccion": REF_POINT_MODE,
+           "puntos": {"centro_celda": {"lat": round(clat, 4),
+                                       "lon": round(clon, 4)},
+                      "sensores": {"lat": round(plat, 4),
+                                   "lon": round(plon, 4), "n": nsens,
+                                   "centroide": {"lat": round(slat, 4),
+                                                 "lon": round(slon, 4)}},
+                      "distancia_km": dist},
+           "errores": {}}
+    slat, slon = plat, plon
+    sitios = {"centro": (clat, clon), "sensores": (slat, slon)}
+    series_clean = _series_limpias_lectura(geo3, hours, mac=mac)
+    out["metricas_sensor"] = sorted(series_clean)
+
+    # ── 1. CAMS en los dos sitios y cabinas ─────────────────────────────────
+    refs = {}
+    if SATCOMP_ENABLED:
+        for k, (la, lo) in sitios.items():
+            try:
+                refs[k] = fetch_reference(geo3, hours, lat=la, lon=lo)
+            except Exception as e:
+                out["errores"]["cams_" + k] = str(e)
+    ultimo = lambda m: (float(series_clean[m][1][-1])
+                        if m in series_clean and len(series_clean[m][1])
+                        else None)
+    off, prov = None, None
+    try:
+        off, _src, meta = fetch_official_any(
+            geo3, hours, t_c=ultimo("tmp"), p_hpa=ultimo("prs"), mac=mac)
+        prov = (meta or {}).get("provider")
+        out["oficial"] = {"provider": prov,
+                          "stations": len((meta or {}).get("stations") or [])}
+    except Exception as e:
+        out["errores"]["oficial"] = str(e)
+
+    # ── 2. CAMS frente a las cabinas, en cada sitio ─────────────────────────
+    if off and len(refs) == 2:
+        cc = {}
+        for m in sorted(set(off) & set(refs["centro"]) & set(refs["sensores"])
+                        - {"aod"}):
+            a = geoscf.compara(refs["centro"][m], off[m])
+            b = geoscf.compara(refs["sensores"][m], off[m])
+            q = geoscf.quien_se_acerca(refs["centro"][m], refs["sensores"][m],
+                                       off[m], nombres=("centro", "sensores"))
+            if a or b:
+                cc[m] = {"centro": a, "sensores": b,
+                         "mas_cerca": (q or {}).get("mas_cerca"),
+                         "error_abs_mediano": (
+                             {"centro": q["error_centro"],
+                              "sensores": q["error_sensores"]} if q else None)}
+        out["cams_contra_cabinas"] = cc
+
+    # ── 3. Etiquetas y factores que publicaria el analisis ──────────────────
+    off_conf = None
+    if off:
+        off_conf = build_confidence(compare_with_reference(series_clean, off))
+    por_sitio = {}
+    for k, ref in refs.items():
+        comp = compare_with_reference(series_clean, ref)
+        conf = build_confidence(comp)
+        # sin cabina el analisis publica la de CAMS sin 'source'; aqui se
+        # dice de donde sale, que es lo que se esta comparando
+        final = (merge_confidence(conf, off_conf, official_source=prov or
+                                  "oficial") if off_conf else
+                 {m: dict(c, source="cams") for m, c in conf.items()})
+        por_sitio[k] = {"solo_cams": conf, "final": final,
+                        "factor": pm_corrections(comp, basis="cams")}
+    if len(por_sitio) == 2:
+        et, et_cams, fac = {}, {}, {}
+        c, s = por_sitio["centro"], por_sitio["sensores"]
+        for m in sorted(set(c["final"]) | set(s["final"])):
+            fc, fs = c["final"].get(m) or {}, s["final"].get(m) or {}
+            et[m] = {"centro": fc.get("label"), "fuente_centro": fc.get("source"),
+                     "sensores": fs.get("label"),
+                     "fuente_sensores": fs.get("source"),
+                     "cambia": fc.get("label") != fs.get("label")}
+        for m in sorted(set(c["solo_cams"]) | set(s["solo_cams"])):
+            ac, asn = c["solo_cams"].get(m) or {}, s["solo_cams"].get(m) or {}
+            et_cams[m] = {"centro": ac.get("label"), "sensores": asn.get("label"),
+                          "rho": {"centro": ac.get("spearman_rho"),
+                                  "sensores": asn.get("spearman_rho")},
+                          "sesgo_pct": {"centro": ac.get("bias_pct"),
+                                        "sensores": asn.get("bias_pct")},
+                          "cambia": ac.get("label") != asn.get("label")}
+        for m in sorted(set(c["factor"]) | set(s["factor"])):
+            fac[m] = {"centro": (c["factor"].get(m) or {}).get("factor"),
+                      "sensores": (s["factor"].get(m) or {}).get("factor")}
+        out["etiquetas_finales"] = et
+        out["etiquetas_solo_cams"] = et_cams
+        out["factor_pm_contra_cams"] = fac or None
+
+    # ── 4. Viento, presion y rosa ───────────────────────────────────────────
+    vientos = {}
+    for k, (la, lo) in sitios.items():
+        try:
+            vientos[k] = fetch_wind_series(geo3, hours, lat=la, lon=lo)
+        except Exception as e:
+            out["errores"]["viento_" + k] = str(e)
+    if len(vientos) == 2:
+        wc, ws = vientos["centro"], vientos["sensores"]
+        hs = sorted(set(wc) & set(ws))
+        difs = [_dif_angular(wc[h][1], ws[h][1]) for h in hs
+                if wc[h][0] >= ROSE_CALM_KMH and ws[h][0] >= ROSE_CALM_KMH]
+        med = lambda xs: (round(float(np.median(xs)), 1) if xs else None)
+        out["viento"] = {
+            "horas": len(hs), "horas_sin_calma_en_ambos": len(difs),
+            "dif_direccion_mediana_deg": med(difs),
+            "pct_horas_dif_mayor_45": (round(100.0 * sum(d > 45 for d in difs)
+                                             / len(difs), 1) if difs else None),
+            "vel_mediana_kmh": {"centro": med([wc[h][0] for h in hs]),
+                                "sensores": med([ws[h][0] for h in hs])}}
+        out["presion_hpa"] = {
+            "centro": med([wc[h][3] for h in hs if wc[h][3] is not None]),
+            "sensores": med([ws[h][3] for h in hs if ws[h][3] is not None]),
+            "medida_por_sensores": (med([float(x) for x in
+                                         series_clean["prs"][1]])
+                                    if "prs" in series_clean else None)}
+        rosas = {k: pollution_rose(geo3, hours, series_clean, lat=la, lon=lo)
+                 for k, (la, lo) in sitios.items()}
+        out["rosa_pm25_sector_dominante"] = {
+            k: _sector_dominante(r) for k, r in rosas.items()}
+        out["rosa_nota"] = {k: (r or {}).get("note") for k, r in rosas.items()}
+
+    # meteo "ahora" (la que muestra el analisis y lee el narrador) frente a
+    # lo ultimo que han medido los propios sensores
+    ahora = {}
+    for k, (la, lo) in sitios.items():
+        try:
+            n = (fetch_weather(geo3, lat=la, lon=lo) or {}).get("now") or {}
+            ahora[k] = {"temp_c": n.get("temperature_c"),
+                        "hr_pct": n.get("humidity_pct"),
+                        "presion_hpa": n.get("pressure_hpa")}
+        except Exception as e:
+            out["errores"]["meteo_" + k] = str(e)
+    if ahora:
+        r1 = lambda x: None if x is None else round(x, 1)
+        ahora["medido_por_sensores"] = {"temp_c": r1(ultimo("tmp")),
+                                        "hr_pct": r1(ultimo("hum")),
+                                        "presion_hpa": r1(ultimo("prs"))}
+        out["meteo_ahora"] = ahora
+
+    # ── 5. Resumen ──────────────────────────────────────────────────────────
+    res = {"distancia_km": dist}
+    votos = [v.get("mas_cerca") for v in (out.get("cams_contra_cabinas") or
+                                          {}).values() if v.get("mas_cerca")]
+    if votos:
+        res["cams_mas_cerca_de_cabinas"] = {k: votos.count(k) for k in
+                                            ("sensores", "centro", "empate")
+                                            if k in votos}
+    if "etiquetas_finales" in out:
+        res["etiquetas_finales_que_cambian"] = sorted(
+            m for m, e in out["etiquetas_finales"].items() if e["cambia"])
+        res["etiquetas_solo_cams_que_cambian"] = sorted(
+            m for m, e in out["etiquetas_solo_cams"].items() if e["cambia"])
+    if out.get("viento"):
+        res["viento_dif_mayor_45_pct"] = out["viento"]["pct_horas_dif_mayor_45"]
+        dc = (out["rosa_pm25_sector_dominante"].get("centro") or {}).get("sector")
+        ds = (out["rosa_pm25_sector_dominante"].get("sensores") or {}).get("sector")
+        res["rosa_pm25_cambia_de_sector"] = (dc != ds) if (dc and ds) else None
+    out["resumen"] = res
+    if not out["errores"]:
+        del out["errores"]
+    return jsonify(out)
+
 
 def _rho_spearman(a, b):
     """Spearman robusto: None si no hay varianza o sale NaN."""
@@ -4238,6 +4781,17 @@ def lag_scan(geo3=None):
             log.warning("lag-scan: EEA no disponible en %s: %s", geo3, e)
     if "eea" in fuentes:
         offsets["eea"] = (eea.EEA_HOUR_OFFSET, "EEA_HOUR_OFFSET")
+    # GEOS-CF: modelo, no cabina, pero su hora tambien hay que fecharla
+    # (sella las medias horarias en el centro de la hora: ver geoscf.py)
+    if geoscf.GEOSCF_ENABLED and lat is not None:
+        try:
+            s_geo, _m = geoscf.fetch_series(hours, lat=lat, lon=lon)
+            if s_geo:
+                fuentes["geoscf"] = s_geo
+                offsets["geoscf"] = (geoscf.GEOSCF_HOUR_OFFSET,
+                                     "GEOSCF_HOUR_OFFSET")
+        except Exception as e:
+            log.warning("lag-scan: GEOS-CF no disponible en %s: %s", geo3, e)
 
     out = {"zone": geo3, "hours": hours, "mac": mac,
            "metricas_sensor": sorted(sens), "fuentes": {}}

@@ -743,6 +743,188 @@ y dice por fuente `hora_buena`, `desfasada`, `indicio`, `inconsistente` o
 `?mac=` lo hace con un solo sensor, que si está junto a una cabina da mucha
 más señal que la mediana de la zona.
 
+## 11. Un segundo modelo para medir la incertidumbre de CAMS
+
+**La pregunta.** Donde no hay cabina, la única referencia es CAMS, y un modelo
+solo no dice cuánto fiarse de él. La idea era añadir un segundo modelo
+independiente —GEOS-CF v2, de la NASA: global, 0,25°, horario, los mismos
+seis contaminantes y el AOD por componente— y leer su acuerdo con CAMS como
+incertidumbre: si coinciden, más confianza; si discrepan, menos. Antes de
+meterlo en nada se validó en solo lectura con `/geoscf-debug`, que en el
+mismo punto compara GEOS-CF con las cabinas y con CAMS. Medido el 24-nov-2026
+en tres zonas, con 35 a 72 horas comunes.
+
+**Primero, que llegue.** `geoscf.py` lee el servidor OPeNDAP de la NASA en
+texto plano (`.ascii`), sin netCDF ni HDF5: nada compilado que pueda repetir
+el SIGILL del caso 10. El primer despliegue pidió 168 h × 6 variables de golpe
+y agotó el timeout de 60 s. La sonda midió el coste, que crece con las horas:
+para una variable, 6 h → 3,6 s, 24 h → 6,6 s, 72 h → 26,7 s; con las seis, un
+bloque de 24 h tardó de 24 a 37 s y uno 61,6 s. Ahora se pide por bloques
+(24 h, que bajan a 12 h tras ese timeout y se quedan ahí: 11–30 s cada uno),
+del más reciente al más antiguo, con un presupuesto por llamada y una caché en
+disco que continúa donde se quedó. Y el análisis de GEOS-CF llega con **36 h
+de retraso**: no sirve como referencia en tiempo real, solo a posteriori.
+
+**Bilbao (`ezt`, 12 cabinas vascas a menos de 7 km, 72 h).**
+
+| | GEOS-CF / cabinas | ρ | error GEOS-CF · CAMS | más cerca |
+|---|---|---|---|---|
+| NO2 | 0,59 | 0,77 | 3,4 · 3,2 | empate |
+| O3 | 1,51 | 0,42 | 33,6 · 6,0 | CAMS |
+| PM10 | 0,83 | 0,42 | 2,3 · 1,6 | CAMS |
+| PM2.5 | 1,36 | −0,15 | 1,6 · 1,1 | CAMS |
+| SO2 | 0,18 | 0,56 | 2,9 · 2,1 | CAMS |
+| CO | 0,76 | 0,35 | — (CAMS no da CO) | — |
+
+CAMS gana 4 de 5, pero aquí la competición no es justa: CAMS Europa parte de
+análisis que asimilan las estaciones europeas, entre ellas las vascas vía la
+EEA, y GEOS-CF no asimila estaciones de suelo. El O3 alto de GEOS-CF es un
+sesgo que la propia NASA documenta en la v2, y encaja con su NO2 bajo: en una
+celda de 25 km el NO2 se diluye y el modelo destruye menos ozono que la
+ciudad real. Días limpios (PM2.5 de 3 µg/m³ en las cabinas, 46 % del AOD de
+sal marina): a esos niveles la ρ de PM es ruido.
+
+**Bogotá (`d2g`, 8 cabinas de OpenAQ, 35 h).**
+
+| | GEOS-CF / cabinas | ρ | error GEOS-CF · CAMS | más cerca |
+|---|---|---|---|---|
+| NO2 | 0,77 | 0,88 | 13,8 · 10,8 | CAMS |
+| CO | 0,67 | 0,78 | — | — |
+| O3 | 4,4 | 0,80 | 37,2 · 18,5 | CAMS |
+| PM2.5 | 1,40 | 0,06 | 13,3 · 9,4 | CAMS |
+| PM10 | 0,92 | 0,54 | 8,4 · 21,5 | GEOS-CF |
+| SO2 | 0,88 | −0,16 | 2,3 · 5,8 | GEOS-CF |
+
+Fuera de Europa GEOS-CF compite (2 de 5), pero su acierto en PM10 es
+casualidad: **su PM10 es igual a su PM2.5** (31,56 y 31,56; en Cali 25,31 y
+25,28). No tiene fracción gruesa —el polvo de calzada que hace que el PM10
+real de Bogotá sea 1,5 veces el PM2.5—, y un PM2.5 alto compensa por azar el
+grueso que falta.
+
+**Cali (`d29`, sin cabinas: OpenAQ no tiene ninguna a menos de 25 km).**
+Solo modelo contra modelo: el PM2.5 de GEOS-CF es **5,7 veces** el de CAMS
+(25,3 frente a 4,4 µg/m³) y el NO2 2,6 veces; en O3 coinciden (ρ 0,84). Parecía
+exactamente la incertidumbre que se buscaba. El desempate lo dieron los 13
+sensores de la zona: **6,6 µg/m³** de media en 48 h (`/compare/d29`), con
+CAMS en 3,4. Los sensores de bajo coste suelen leer por encima, y más con la
+humedad de Cali, así que el PM2.5 real está en ese orden o por debajo:
+**GEOS-CF va unas cuatro veces alto**, no CAMS bajo. Las ventanas no
+coincidían del todo (GEOS-CF acababa el 23 a las 08Z), pero un factor 4 no
+sale de un día de diferencia. En Colombia el 81–85 % del AOD de GEOS-CF es
+sulfato; la desgasificación volcánica andina, que el modelo incluye en sus
+emisiones, es una hipótesis sin comprobar.
+
+**Lo que se decidió.** GEOS-CF **no entra** en la cadena de referencia ni en
+las etiquetas de confianza, y se descarta usar el desacuerdo entre modelos
+como incertidumbre. Con sesgos sistemáticos tan claros —O3 alto en las tres
+ciudades, NO2 bajo en ciudad, PM2.5 alto en los Andes, sin PM grueso— el
+desacuerdo mide sobre todo el error de GEOS-CF, no la incertidumbre de CAMS:
+en Cali habría rebajado la confianza justo donde CAMS casa mejor con los
+sensores. Se queda en solo lectura para tres cosas que sí ha demostrado: el
+AOD por componente, para decir de qué es un episodio (la sal marina en
+Bilbao salió bien; falta verlo con polvo o humo); la forma horaria del NO2 y
+el CO (ρ 0,77–0,88); y un segundo reloj en `/lag-scan`.
+
+**Lo que destapó de paso.** `/geoscf-debug` publica dónde pide CAMS el
+análisis de producción: en el **centro de la celda geo3**, no en los
+sensores. Eso son **62 km** en `ezt` (al otro lado de la divisoria
+cantábrica), **43 km** en `d2g` y **18 km** en `d29`. La meteo y el viento,
+igual. La cadena oficial pasó al centroide de los sensores hace tiempo (caso
+1); CAMS se quedó atrás. Se midió y se corrigió: es el caso 12.
+
+**Verificación en el servidor.** `bash scripts/sonda-geoscf.sh` comprueba eje,
+dimensiones, proyección múltiple, componentes y cuánto tarda el servidor según
+las horas pedidas. `curl localhost:5000/geoscf-debug/<geo3>` hace el cotejo;
+si sale `parcial`, se repite hasta que desaparezca (lo ya bajado queda en
+caché). `llenado` publica lo que el módulo ha aprendido del servidor (bloque
+vigente, colecciones que se piden de una en una) y `peticiones` la traza del
+último llenado, con su celda.
+
+## 12. CAMS y la meteo se pedían a 62 km de los sensores
+
+**Qué pasaba.** La cadena oficial busca las cabinas alrededor del centroide de
+los sensores desde el caso 1, pero CAMS, la meteo y el viento se seguían
+pidiendo en el **centro de la celda geo3**, que mide ~156 km. En `ezt` ese
+centro cae en las Merindades de Burgos, **a 62 km de Barakaldo** y al otro
+lado de la divisoria; en `d2g`, a 43 km de Bogotá; en `d29`, a 18 km de Cali.
+Lo destapó `/geoscf-debug` (caso 11) al pedir CAMS en el punto real para
+comparar modelos.
+
+**Cómo se midió.** `/punto-debug/<geo3>` pide todo en los dos sitios y usa
+como árbitros las cabinas y los propios sensores, sin escribir en ningún
+histórico. 24-nov-2026, 165 h. Bilbao, CAMS frente a las 12 cabinas
+(cociente de medianas · ρ):
+
+| | centro de la celda (62 km) | sensores |
+|---|---|---|
+| NO2 | ×0,12 · 0,23 | **×1,00** · 0,63 |
+| PM2.5 | ×0,47 · 0,39 | **×1,03** · 0,51 |
+| PM10 | ×0,40 · 0,34 | ×0,69 · 0,56 |
+| SO2 | ×0,03 · 0,19 | ×0,54 · 0,46 |
+| O3 | ×1,05 · 0,28 | ×0,90 · 0,58 |
+
+**Lo que costaba.**
+- **El diagnóstico frente a CAMS salía al revés.** En Bilbao, «el sensor de
+  PM2.5 sobreestima un 109 %» cuando en su sitio subestima un 24 %, que es
+  lo que dicen las cabinas (−19 %). PM10: +59 % en vez de −35 %. En Cali,
+  donde CAMS es la única referencia: +156 % en vez de +18 %.
+- **La rosa de contaminación de Bilbao usaba el viento de la meseta**: 19 km/h
+  de mediana frente a 8 junto a la ría, el 28 % de las horas con más de 45°
+  de diferencia, y el sector dominante del PM2.5 pasaba de SE a O.
+- **La presión del modelo delata el desnivel**: en el centro de la celda, 62
+  hPa menos en Bilbao, 34 en Bogotá y 58 en Cali (300–550 m más arriba).
+- **Las etiquetas finales no cambiaban en ninguna zona**: en Bilbao manda la
+  cabina; en Bogotá los dos puntos caen en la misma celda del CAMS global (los
+  números salían idénticos); en Cali la ρ es baja en los dos. Por eso el
+  fallo no se veía en las etiquetas: estaba en las notas y en la rosa.
+
+**Qué se cambió.** CAMS, meteo y viento se piden en `_punto_ref()`: el
+centroide de los sensores, o el del sensor al analizar uno, redondeado a una
+rejilla de 0,05° para que los sensores cercanos compartan caché (el ciclo de
+publicación analiza sensor a sensor). El factor de PM contra CAMS se guarda
+con la base `cams_sensores`, separada de la antigua `cams`, y el detector de
+deriva no las mezcla: sin cabina se pasa a la nueva cuando tiene
+`DRIFT_MIN_DAYS` días. `REF_POINT_MODE=celda` restaura el comportamiento
+anterior.
+
+**De paso: el sensor de Bogotá.** El único sensor de `d2g` mide 1005 hPa de
+mediana a 2600 m, donde el modelo da 757; 28,8 °C y 35 % de humedad; y PM2.5
+un 84 % por debajo de CAMS con las cabinas en 27,6 µg/m³. O está en
+interior, o su geohash no es el suyo, o el firmware corrige la presión a
+nivel del mar. Las etiquetas de `d2g` dependen solo de él: hay que
+preguntar a su dueño antes de interpretarlas.
+
+## 13. El historial de factores mezclaba la zona con cada sensor
+
+**Qué pasaba.** El detector de deriva (caso 8) juzga la serie diaria del
+factor de PM, `referencia / sensor`: si sube, el sensor lee cada vez más bajo
+—óptica sucia, láser envejecido—. El análisis de zona guarda un factor por
+ciclo; pero el ciclo de publicación analiza además **sensor a sensor**, y cada
+uno de esos análisis guardaba su factor con los **mismos tags** que el de la
+zona. En `ezt`, con 7 sensores, unas 7 de cada 8 entradas del día eran de
+sensores sueltos.
+
+**Por qué no valía.** La mediana diaria era la del «sensor típico de ese
+día», no la de la zona: cambiaba sola cuando un sensor se apagaba, y ese ruido
+ensancha la banda del detector. Y una deriva real de **un** sensor —lo que el
+detector existe para cazar— se diluía: seis días de un sensor a ×1,6 entre
+siete sensores a ×1,2 dejan la mediana en ×1,2. Es el error del caso 8b, que
+mezclaba dos referencias en una serie, con otra cosa mezclada.
+
+**Qué se cambió.** Cada punto de `pm_factor_history` lleva el tag `mac`
+(`zona` para el análisis de zona) y el detector juzga cada serie por
+separado. `/drift/<geo3>` da la serie de la zona, el resumen de cada sensor y
+la lista `sensores_en_deriva`; `?mac=` da el detalle de uno, y el análisis de
+cada sensor lleva su propio `factor_drift`. Se lee una vez por zona y ciclo:
+los análisis de sensor del mismo ciclo comparten la lectura.
+
+**Lo que cuesta.** El historial anterior no dice de qué sensor viene cada
+punto y no se puede repartir: no se juzga, y `/drift` dice cuántos días hay
+(`sin_etiqueta_sensor_dias`). El primer veredicto, de la zona y de cada
+sensor, llega con `DRIFT_MIN_DAYS` días (12). Y solo tienen detector los
+sensores que correlacionan con su referencia (ρ ≥ 0,5): sin factor no hay
+deriva que medir, como en Cali.
+
 ---
 
 ---
@@ -829,7 +1011,7 @@ ACU_LIMITE_DB=2.0      # a menos de esto del límite, 'en_el_limite'
 /euskadi-debug[/<geo3>]          índice de la red vasca, selección y cobertura
 /openaq-debug[/<geo3>]           estaciones OpenAQ del radio y métricas
 /esod-debug/<geo3>               antes/después del filtrado, estado del histórico
-/drift[/<geo3>]                  deriva del factor, con la base que la sustenta
+/drift[/<geo3>][?mac=]           deriva del factor de la zona y de cada sensor, con su base
 /ref-history[/<geo3>]            días de cabina acumulados y si dan para TPB-D
 ```
 
@@ -862,7 +1044,8 @@ bash ~/comprobar.sh u33      # otra zona
    si el sensor dice ~2,18 ppm: si sí, es calibración; si no, es el firmware.
 2. **Revisar `EZTTTGOTD0CC4E`**: su óptico de PM ya no publica nada y la
    validación cruzada lo marcó por temperatura anómala.
-3. **Revocar el token de Telegram** en @BotFather (estuvo en texto plano).
+3. ~~Revocar el token de Telegram en @BotFather (estuvo en texto plano).~~
+   Hecho.
 4. **Desplegar el firmware corregido del módulo de ruido C3** (desbordamiento de
    `micros()` cada 71,58 min + watchdog).
 5. `d29` (Cali) sigue sin cabina a menos de 25 km, que es el máximo de la API de

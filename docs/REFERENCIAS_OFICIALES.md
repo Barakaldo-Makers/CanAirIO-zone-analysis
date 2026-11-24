@@ -13,8 +13,12 @@ eran estaciones reales:
 | `d29` Cali | CAMS | **modelo** |
 | `d2g` Bogotá | CAMS | **modelo** |
 
-Ahora las cinco se validan contra estaciones físicas, y sin configurar nada por
-zona.
+Ahora cuatro de las cinco se validan contra estaciones físicas, y sin
+configurar nada por zona. **Cali (`d29`) no**: OpenAQ no tiene ninguna
+estación a menos de 25 km (comprobado el 24-nov-2026, `/openaq-debug/d29` →
+`locations: []`), así que allí la única referencia sigue siendo CAMS. Por qué
+un segundo modelo no lo arregla está en
+[`VALIDACION.md`, caso 11](VALIDACION.md#11-un-segundo-modelo-para-medir-la-incertidumbre-de-cams).
 
 ---
 
@@ -52,9 +56,37 @@ geométrico puede quedar a 100 km de los sensores reales, así que buscar
 estaciones "en 25 km alrededor del centro de la celda" habría dado resultados
 absurdos. `zone_sensor_center()` promedia las posiciones decodificadas del
 geohash fino de 7 caracteres de los sensores que están emitiendo de verdad, y
-solo cae al centro de la celda si ninguno publica posición.
+solo cae al centro de la celda si ninguno publica posición. Desde la 1.6.0,
+CAMS, la meteo y el viento se piden en ese mismo punto (redondeado a 0,05°):
+hasta entonces seguían en el centro de la celda.
 
 ---
+
+### Un segundo modelo: GEOS-CF (NASA)
+
+Cuando ninguna cabina cubre la zona queda CAMS, y un modelo solo no dice
+cuánto se puede fiar uno de él. Desde la 1.6.0, `geoscf.py` lee el modelo
+de composición de la NASA (GEOS-CF v2: global, 0,25°, horario, los mismos
+seis contaminantes y el AOD por componente) en texto plano desde su
+servidor OPeNDAP, sin librerías compiladas. De momento es **solo de
+lectura**: `/geoscf-debug` lo coteja con las cabinas y con CAMS pedido en
+el mismo punto, y `/lag-scan` fecha su hora contra los sensores.
+
+**Validado el 24-nov-2026 y descartado como referencia** (detalle en
+[`VALIDACION.md`, caso 11](VALIDACION.md#11-un-segundo-modelo-para-medir-la-incertidumbre-de-cams)):
+CAMS queda más cerca de las cabinas en Bilbao (4 de 5) y en Bogotá (3 de 5),
+y GEOS-CF tiene sesgos sistemáticos —O3 alto en las tres ciudades, NO2 bajo
+en ciudad, PM2.5 alto en los Andes y sin fracción gruesa—. En Cali, sin
+cabinas, su PM2.5 era 5,7 veces el de CAMS, y los sensores de la zona dieron
+la razón a CAMS. Su desacuerdo con CAMS mide su propio error, no la
+incertidumbre de CAMS. Sigue en solo lectura por el AOD por componente, la
+forma horaria del NO2 y el CO, y como segundo reloj en `/lag-scan`.
+
+**Lo que destapó el cotejo**: CAMS, la meteo y el viento se pedían en el
+centro de la celda geo3, no en el centroide de los sensores (ver el
+apartado anterior); en `ezt`, a **62 km**. Corregido en la 1.6.0, con la
+medida en
+[`VALIDACION.md`, caso 12](VALIDACION.md#12-cams-y-la-meteo-se-pedían-a-62-km-de-los-sensores).
 
 ## 2. Red vasca: de lista fija a descubrimiento
 

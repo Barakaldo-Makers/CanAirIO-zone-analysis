@@ -150,10 +150,12 @@ Para tener cabinas reales fuera de una red local soportada, saca una
 | `GET /openaq-debug[/<geo3>]` · `/euskadi-debug[/<geo3>]` | diagnóstico de referencias |
 | `GET /eea-debug[/<geo3>]` | referencia EEA: estaciones, traza de la descarga, cotejo estación a estación con la red local |
 | `GET /lag-scan[/<geo3>]` | qué referencia tiene la hora buena: sensores contra cada fuente desplazada −3..+3 h, con remuestreo por días |
+| `GET /geoscf-debug[/<geo3>]` | NASA GEOS-CF v2 como segundo modelo: series, AOD por componente, cotejo contra cabinas y contra CAMS en el mismo punto (solo lectura) |
+| `GET /punto-debug[/<geo3>]` | cuánto cuesta pedir CAMS, la meteo y el viento en el centro de la celda geo3 en vez de en los sensores: contra cabinas, etiquetas, viento y rosa (solo lectura) |
 | `GET /acustica[/<geo3>]` | indicadores acústicos de largo plazo frente al RD 1367/2007 y la OMS 2018 |
 | `GET /narrativa/<geo3>` | resumen en lenguaje llano vía API remota (apagado por defecto) |
 | `GET /esod-debug/<geo3>` | antes/después del filtrado y estado del histórico |
-| `GET /drift[/<geo3>]` · `/ref-history[/<geo3>]` | deriva del factor · historial de cabina |
+| `GET /drift[/<geo3>][?mac=]` · `/ref-history[/<geo3>]` | deriva del factor de la zona y de cada sensor (lista de los que derivan; `?mac=` para uno) · historial de cabina |
 | `GET /run-cycle` · `/publish` | fuerza un ciclo · fuerza la publicación |
 
 > Las estadísticas por métrica se publican bajo **`statistics`**, no `metrics`.

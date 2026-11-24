@@ -31,6 +31,7 @@ estática de GitHub Pages y en avisos de Telegram.
 │   ├── euskadi.py               ← red oficial vasca, selección automática
 │   ├── openaq.py                ← referencia oficial GLOBAL (OpenAQ v3)
 │   ├── eea.py                   ← referencia oficial EUROPEA (Agencia Europea de Medio Ambiente)
+│   ├── geoscf.py                ← segundo MODELO: NASA GEOS-CF v2 (OPeNDAP en texto plano)
 │   ├── acustica.py              ← indicadores acústicos (Lden, Ld/Le/Ln, L90)
 │   ├── narrador.py              ← redacción vía API remota, con verificador de cifras
 │   ├── publisher.py             ← exporta JSON y hace git push
@@ -127,7 +128,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | 4 | `convert_gases()` | ppm → µg/m³ usando la T y P reales de la estación |
 | 5 | `analyze_series()` | Mann-Kendall, Theil-Sen, IC 95 %; `correlations()` para Spearman entre métricas |
 | 6 | `fetch_weather()` | Open-Meteo: temperatura, humedad, viento, **weathercode**, nubosidad, visibilidad, UV |
-| 7 | `fetch_reference()` | CAMS/Copernicus (cobertura global) |
+| 7 | `fetch_reference()` | CAMS/Copernicus (cobertura global), pedido en `_punto_ref()`: el centroide de los sensores desde la 1.6.0 |
 | 8 | `zone_sensor_center()` | Posición real de los sensores (la celda geo3 mide 156 km). Con `mac`, la de ESE sensor |
 | 8b | `fetch_official_any()` | Cadena de referencia oficial: red vasca (por cercanía + cobertura de métricas) → OpenAQ global → EEA (Europa; respaldo de la red local) → nada |
 | 9 | `build_confidence()` + `merge_confidence()` | Etiqueta por métrica tomando el **mejor veredicto** (no el mejor rho); empate a favor de la cabina oficial |
@@ -162,6 +163,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | Open-Meteo Forecast | `api.open-meteo.com/v1/forecast` | Meteo actual y previsión |
 | Open-Meteo Historical Forecast | `historical-forecast-api.open-meteo.com` | Viento pasado (rosa de contaminación) |
 | Open-Meteo Air Quality | `air-quality-api.open-meteo.com` | Referencia CAMS/Copernicus |
+| NASA GEOS-CF v2 | `opendap.nccs.nasa.gov/dods/gmao/geos-cf/v2` | Segundo modelo, solo lectura: validado y descartado como referencia ([`VALIDACION.md`, caso 11](VALIDACION.md#11-un-segundo-modelo-para-medir-la-incertidumbre-de-cams)). Recortes `.ascii` de un punto; sin clave |
 | Open Data Euskadi | `opendata.euskadi.eus/.../calidad_aire_2026/…` | Red vasca: 62 estaciones. `estaciones.csv` (coordenadas) + `url.txt` (URLs reales) + `datos_horarios/*.csv` |
 | OpenAQ v3 | `api.openaq.org/v3` | Estaciones oficiales de ~100 países. Requiere API key gratuita (`OPENAQ_API_KEY`) |
 
@@ -192,6 +194,10 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 /euskadi-debug[/<geo3>]          índice de la red vasca, selección y cobertura
 /openaq-debug[/<geo3>]           estaciones OpenAQ del radio y métricas
 /official-sources[?max_tier=N]   qué referencia oficial usa cada zona activa
+/eea-debug[/<geo3>]              referencia EEA y cotejo cabina a cabina
+/lag-scan[/<geo3>]               qué fuente tiene la hora buena (sensores como árbitro)
+/geoscf-debug[/<geo3>]           GEOS-CF (NASA) contra cabinas y contra CAMS en el mismo punto
+/punto-debug[/<geo3>]            CAMS/meteo/viento en el centro de celda vs en los sensores
 
 > Las estadísticas por métrica se publican como **`statistics`**, no `metrics`
 > (`result["statistics"] = zs["metrics"]`). Confundirlas hace que un verificador

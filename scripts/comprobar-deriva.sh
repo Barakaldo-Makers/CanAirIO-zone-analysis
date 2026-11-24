@@ -47,9 +47,10 @@ J="$(mktemp)"; trap 'rm -f "$J"' EXIT
 paso "Deriva del factor de corrección (regla α-de-W)"
 curl -s --max-time 120 "$API/drift/$ZONA" > "$J" 2>/dev/null
 if [ ! -s "$J" ]; then avi "sin respuesta de /drift/$ZONA"; else
-python3 - "$J" <<'PY'
+python3 - "$J" "$API" <<'PY'
 import sys, json, textwrap
 d = json.load(open(sys.argv[1], encoding="utf-8"))
+API = sys.argv[2]
 if "error" in d:
     print("   ERROR:", d["error"]); sys.exit(0)
 print("   activo=%s  ventana=%s d  alpha=%s  minimo=%s d  k=%s sigma" % (
@@ -59,7 +60,7 @@ z = d.get("zones") or {}
 if not z:
     print("\n   Sin historial de factores todavía."); sys.exit(0)
 for g, info in sorted(z.items()):
-    print("\n   %s · base usada: %s" % (g, info.get("basis", "?")))
+    print("\n   %s · zona · base usada: %s" % (g, info.get("basis") or "-"))
     disp = info.get("bases_available") or {}
     if disp:
         print("      puntos por base: " + ", ".join("%s=%s" % kv
@@ -91,6 +92,30 @@ for g, info in sorted(z.items()):
                     cb.get("veredicto")))
             for l in textwrap.wrap(cb.get("nota", ""), 74):
                 print("              " + l)
+    # 1.6.0: la zona y cada sensor tienen su propia serie de factores
+    if info.get("sin_etiqueta_sensor_dias"):
+        print("      historial anterior a la separacion por sensor: %s dias "
+              "(mezcla zona+sensores, no se juzga)"
+              % info["sin_etiqueta_sensor_dias"])
+    sens = info.get("sensores") or {}
+    if sens:
+        enderiva = info.get("sensores_en_deriva") or []
+        print("\n   %s · sensores con historial propio: %d · en deriva: %s"
+              % (g, len(sens), ", ".join((sens[m].get("name") or m[-6:])
+                                         for m in enderiva) or "ninguno"))
+        for mk, v in sorted(sens.items(),
+                            key=lambda kv: (kv[1].get("name") or kv[0])):
+            for k, x in sorted((v.get("metrics") or {}).items()):
+                if x.get("status") == "sin_historial_suficiente":
+                    desc = "%s/%s dias" % (x.get("days"), d.get("min_days"))
+                else:
+                    desc = "%-14s x%s -> x%s (%+.1f %%)" % (
+                        x.get("status"), x.get("baseline_factor"),
+                        x.get("recent_factor"), x.get("change_pct") or 0)
+                print("      %-14s %-5s %s" % (
+                    (v.get("name") or mk[-6:])[:14], k, desc))
+        print("      detalle de un sensor: curl -s \"%s/drift/%s?mac=<mac>\""
+              % (API, g))
 PY
 fi
 

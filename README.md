@@ -148,10 +148,12 @@ For real stations outside a supported local network, get a free
 | `GET /openaq-debug[/<geo3>]` · `/euskadi-debug[/<geo3>]` | reference diagnostics |
 | `GET /eea-debug[/<geo3>]` | EEA reference: stations, download trace, station-by-station check against the local network |
 | `GET /lag-scan[/<geo3>]` | which reference has the right hour: sensors vs each source shifted −3..+3 h, with day-block bootstrap |
+| `GET /geoscf-debug[/<geo3>]` | NASA GEOS-CF v2 as a second model: series, AOD by component, check against official stations and against CAMS at the same point (read-only) |
+| `GET /punto-debug[/<geo3>]` | cost of fetching CAMS, weather and wind at the geo3 cell centre instead of at the sensors: vs official stations, confidence labels, wind and pollution rose (read-only) |
 | `GET /acustica[/<geo3>]` | long-term noise indicators vs RD 1367/2007 and WHO 2018 |
 | `GET /narrativa/<geo3>` | plain-language summary through a remote API (off by default) |
 | `GET /esod-debug/<geo3>` | outlier filtering before/after, history state |
-| `GET /drift[/<geo3>]` · `/ref-history[/<geo3>]` | factor drift · reference history |
+| `GET /drift[/<geo3>][?mac=]` · `/ref-history[/<geo3>]` | factor drift of the zone and of each sensor (list of sensors drifting; `?mac=` for one) · reference history |
 | `GET /run-cycle` · `/publish` | force a cycle · force publication |
 
 > Per-metric statistics are published under **`statistics`**, not `metrics`.

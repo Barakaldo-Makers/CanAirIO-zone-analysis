@@ -3,6 +3,195 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.6.0] — 2026-11-24
+
+### Añadido
+- **`geoscf.py`: segundo modelo de referencia, NASA GEOS-CF v2**, junto a
+  CAMS. Es el modelo de composición del GMAO: global, 0,25° (~25 km),
+  horario, con los seis contaminantes que ya cotejamos (PM2.5, PM10, NO2,
+  O3, SO2, CO) y además el **AOD por componente** —polvo, sal marina,
+  carbono negro, orgánico, sulfato-nitrato-amonio—, que dice *qué* es un
+  episodio. Dos modelos independientes en el mismo punto dan por fin una
+  medida de la incertidumbre de la referencia de modelo, que con uno solo no
+  existía. Sin clave ni registro.
+  **Se lee en texto plano**: el servidor OPeNDAP de la NASA (GrADS Data
+  Server) devuelve con `.ascii` el recorte de un punto (unos KB). No hace
+  falta netCDF4, HDF5 ni ninguna librería compilada, así que no puede
+  repetir el SIGILL de la 1.5.0 en el Q6600: solo `requests`. Verificado
+  en el servidor el 24-nov con `curl` (celda de Barakaldo, `[533][708]`).
+  Trampas cubiertas, cada una con su prueba: los **corchetes no pueden ir
+  codificados** (`%5B` → "wrong URL or bad injection", y el servidor lo
+  dice con HTTP 200: se detecta); las **dimensiones se leen del `.dds`**
+  porque no son iguales en todas las colecciones (`aqc` lleva nivel
+  vertical, `xgc` no); el **eje de tiempo sale de la página de
+  información** de la colección, con `GEOSCF_T0` de respaldo; las medias
+  horarias se **sellan en el centro de la hora** (09:30 = media de 09:00 a
+  10:00) y van al cubo de las 09:00, el convenio del motor, con
+  `GEOSCF_HOUR_OFFSET` por si `/lag-scan` dijera otra cosa; los gases
+  llegan en **mol/mol** y se pasan a µg/m³ a 293,15 K y 101,325 kPa (las
+  condiciones de la Directiva 2008/50/CE con las que publican las
+  cabinas), **CO a mg/m³**; el PM llega a **35 % de humedad con el agua
+  incluida** (`pm25_rh35`), no seco; el relleno `1.0E15` se descarta. Si el
+  servidor rechaza una petición con varias variables o devuelve solo
+  alguna, las que faltan se piden de una en una y la colección queda
+  marcada para no volver a intentarlo; `/geoscf-debug` lo cuenta en
+  `peticiones`. El de la NASA las devuelve todas, pero **en orden
+  inverso** (a `pm25_rh35,no2` contesta `no2` primero): se leen por nombre. **El eje de tiempo está contrastado por dos vías**: la
+  página de información y el mapa de tiempo que acompaña a cada respuesta
+  (`739944.2708` para el índice 11421 = 23-nov 06:30Z: la hora coincide
+  exacta; la fecha va 2 días por delante con `date.fromordinal` por el
+  calendario de GrADS en "días desde 1-1-1", y por eso ese mapa no se usa
+  para fechar).
+  **Descarga por bloques con presupuesto y caché incremental.** El primer
+  despliegue pidió 168 h × 6 variables de golpe y agotó el timeout de 60 s
+  (el eje y la celda sí salieron bien). Medido después con la sonda, para
+  una variable: 6 h → 3,6 s, 24 h → 6,6 s, 72 h → 26,7 s; unos 3 s fijos
+  más 0,3–0,4 s por hora. Ahora se pide en bloques de
+  `GEOSCF_CHUNK_H` horas (24), **del más reciente al más antiguo**; un
+  timeout parte el bloque por la mitad hasta `GEOSCF_CHUNK_MIN_H` (6) y el
+  tamaño reducido **se recuerda** —si no, cada llamada perdería 60 s en el
+  mismo timeout—; dos seguidos con el mínimo paran. Cada llamada gasta como mucho
+  `GEOSCF_BUDGET_S` (75 s) y devuelve lo que haya, marcado `parcial`; lo
+  bajado queda en una **caché en disco** por celda (`GEOSCF_CACHE_DIR`), así
+  que la siguiente llamada sigue donde lo dejó y, con la caché llena, el
+  refresco horario es **una petición de una hora**. La caché va atada al t0
+  del eje: si la NASA lo rebasara, se descarta en vez de mezclarse. Un solo
+  llenado a la vez. `/geoscf-debug` publica cada petición con su duración y
+  su resultado (`peticiones`), también cuando falla: la primera versión no
+  guardaba la traza si la petición moría, y salía `peticiones: null`. La
+  traza es la del **último llenado y su celda** (la segunda versión heredaba
+  peticiones del anterior, y `/geoscf-debug/d29` enseñaba las de Bilbao), y
+  lo que el módulo aprende del servidor —bloque vigente, colecciones que se
+  piden de una en una— se publica aparte, en `llenado`, como estado.
+  **El eje se valida entero**: fin − inicio tiene que ser (n − 1) horas al
+  minuto. La primera versión miraba el paso medio con 1 s de tolerancia, y
+  en 11 424 horas una hora de descuadre cambia el paso medio en 0,3 s: se
+  colaba y desplazaba el final. Lo cazó un test.
+  **Validado en producción el 24-nov y descartado como referencia**: no
+  entra en la cadena ni en las etiquetas de confianza. CAMS queda más cerca
+  de las cabinas en Bilbao (4 de 5; ahí no es justo, porque CAMS Europa
+  asimila esas estaciones) y en Bogotá (3 de 5), y GEOS-CF tiene sesgos
+  sistemáticos: O3 alto en las tres ciudades (×1,5 en Bilbao, ×4,4 en
+  Bogotá), NO2 bajo en ciudad, PM2.5 alto en los Andes y **PM10 igual a su
+  PM2.5** (sin fracción gruesa). En Cali, sin cabinas, su PM2.5 era 5,7
+  veces el de CAMS, y los 13 sensores de la zona (6,6 µg/m³) dieron la razón
+  a CAMS. Usar el desacuerdo entre modelos como incertidumbre habría rebajado
+  la confianza justo donde CAMS acierta, así que se descarta. Se queda en
+  solo lectura por el AOD por componente, la forma horaria del NO2 y el CO,
+  y como segundo reloj en `/lag-scan`. Todo en
+  [`docs/VALIDACION.md`, caso 11](docs/VALIDACION.md#11-un-segundo-modelo-para-medir-la-incertidumbre-de-cams).
+- Endpoint **`/geoscf-debug[/<geo3>]`** (`?hours=168`, `?mac=`): eje,
+  celda, series, AOD por componente de las últimas 24 h y un cotejo
+  contra las cabinas oficiales del punto, contra **CAMS pedido en el mismo
+  punto**, y cuál de los dos modelos queda más cerca de las cabinas en cada
+  métrica (error absoluto mediano, empate por debajo del 10 %).
+- Endpoint **`/punto-debug[/<geo3>]`** (`?hours=168`, `?mac=`): mide cuánto
+  cuesta pedir CAMS, la meteo y el viento en el centro de la celda geo3 (lo
+  que hace el análisis) en vez de en el centroide de los sensores. Pide todo
+  en los dos sitios y publica: CAMS frente a las cabinas en cada punto y
+  cuál se acerca más; las **etiquetas de confianza que publicaría el
+  análisis con cada uno** —solo CAMS y finales, tras combinar con la
+  cabina— y cuáles cambian; el factor de PM contra CAMS; la diferencia de
+  dirección del viento hora a hora y si cambia el sector dominante de la
+  rosa de PM2.5; la presión del modelo frente a la que miden los sensores
+  (delata el desnivel), y la meteo de ahora frente a lo último medido.
+  **Solo lectura**: limpia las series igual que el análisis (rango, MAD con
+  rescate ESOD-WH, interpolación) pero sin grabar en el histórico ESOD, ni
+  en el de factores, ni en el de cabina.
+- **`/lag-scan` fecha también GEOS-CF** contra los sensores, como a las
+  cabinas, con su propia variable de corrección (`GEOSCF_HOUR_OFFSET`).
+- `scripts/sonda-geoscf.sh`: sonda de solo lectura del servidor de la NASA
+  (eje, dimensiones, proyección múltiple, componentes y **cuánto tarda
+  según las horas pedidas**, para ajustar `GEOSCF_CHUNK_H`), sin
+  dependencias más allá de `curl` y `python3`.
+- `tests/test_punto.py`: 34 comprobaciones de `/punto-debug`, del punto
+  de referencia en producción y de la deriva por sensor, con
+  Open-Meteo suplantado en la frontera HTTP y respuestas que dependen del
+  punto pedido: sin punto todo sigue pidiéndose en el centro de la celda,
+  con punto llega a la API y se cachea aparte, y el endpoint no escribe en
+  ningún histórico. Con cabina manda la cabina y la etiqueta final no
+  cambia; sin ella (Cali), sí. Y en producción: el análisis pide CAMS,
+  viento y meteo en el centroide redondeado; dos sensores a 1 km comparten
+  una petición; `REF_POINT_MODE=celda` restaura lo anterior; el detector de
+  deriva nunca mezcla `cams` con `cams_sensores` ni trata esta como cabina.
+  Y la deriva por sensor: el historial anterior a la separación no se
+  juzga; la deriva de un sensor se ve en su serie con la zona estable;
+  `/drift` da la lista de los que derivan con una sola consulta; el análisis
+  de zona y el de cada sensor llevan cada uno la suya. `tests/test_cambios.py`
+  comprueba además el tag `mac` al guardar.
+- `tests/test_geoscf.py`: 67 comprobaciones, con las respuestas **reales**
+  del servidor como fixtures (el `.ascii` del primer `curl`, los pasos 3 y
+  4 de la sonda y la página de información con su `&nbsp;`), la URL
+  exacta del `curl` verificado, las conversiones de unidades, la degradación (página ilegible, proyección
+  rechazada, servidor caído, módulo apagado sin una sola llamada de red),
+  el llenado por bloques (timeouts, presupuesto, reinicio con caché en
+  disco, refresco de una hora, eje rebasado, dos llenados a la vez) y
+  el endpoint de extremo a extremo con Flask.
+
+### Documentación
+- `docs/VALIDACION.md`, **caso 11**: la validación de GEOS-CF en Bilbao,
+  Bogotá y Cali, y por qué no entra. **Caso 12**: CAMS y la meteo pedidos a
+  62 km, lo que costaba y cómo se corrigió. **Caso 13**: el historial de
+  factores mezclaba la zona con cada sensor. `docs/REFERENCIAS_OFICIALES.md` deja de
+  decir que las cinco zonas se validan contra cabinas: **Cali no tiene
+  ninguna en OpenAQ** a menos de 25 km.
+
+### Cambiado
+- `fetch_reference`, `fetch_weather`, `fetch_wind_series` y
+  `pollution_rose` admiten un punto (`lat`, `lon`). Sin él se comportan
+  exactamente igual que antes —centro de la celda geo3, y pedir ese centro
+  explícitamente comparte caché con producción—; la clave de caché incluye
+  el punto.
+
+### Corregido
+- **El historial de factores mezclaba la zona con cada sensor.** El ciclo
+  de publicación analiza sensor a sensor, y cada análisis guardaba su
+  factor de PM en `pm_factor_history` con los mismos tags que el de la
+  zona. En `ezt`, con 7 sensores, unas 7 de cada 8 entradas diarias eran de
+  sensores sueltos: la mediana diaria que juzgaba el detector de deriva era
+  la del «sensor típico del día», cambiaba sola cuando un sensor se apagaba
+  —ruido que ensancha la banda— y la deriva de **un** sensor, que es lo que
+  el detector existe para cazar (óptica sucia, láser envejecido), se diluía
+  en la mediana de los demás. Es el error del caso 8b otra vez: dos cosas
+  distintas en una serie. Ahora cada punto lleva el tag **`mac`** (`zona`
+  para el análisis de zona) y el detector juzga cada serie por separado:
+  la zona en `/drift/<geo3>`, el resumen de cada sensor en `sensores` con
+  la lista `sensores_en_deriva`, y el detalle de uno con `?mac=`. El
+  análisis de cada sensor lleva **su** `factor_drift`, con una sola
+  consulta por zona y ciclo (caché de `DRIFT_CACHE_TTL`, 10 min). El
+  historial anterior no se puede repartir y no se juzga: `/drift` dice
+  cuántos días hay (`sin_etiqueta_sensor_dias`) y el primer veredicto llega
+  con `DRIFT_MIN_DAYS` días. `scripts/comprobar-deriva.sh` enseña los
+  sensores con su nombre.
+- **CAMS, la meteo y el viento se pedían en el centro de la celda geo3, no
+  donde están los sensores.** La celda mide ~156 km: en `ezt` su centro cae
+  en 42,89, −3,52, **a 62 km de Barakaldo**, al otro lado de la divisoria
+  cantábrica; en `d2g` (Bogotá), a 43 km; en `d29` (Cali), a 18 km. La
+  cadena oficial pasó al centroide de los sensores hace tiempo; CAMS y la
+  meteo se quedaron atrás. Medido con `/punto-debug` antes de tocar nada: en
+  Bilbao, CAMS en los sensores casa con las 12 cabinas (NO2 ×1,00, PM2.5
+  ×1,03) y en el centro no (×0,12 y ×0,47); el **sesgo del sensor contra
+  CAMS salía con el signo cambiado** (PM2.5 +109 % en vez de −24 %, que es
+  lo que dicen las cabinas) y en Cali +156 % en vez de +18 %; la rosa de
+  contaminación de Bilbao usaba el viento de la meseta (19 km/h de mediana
+  frente a 8, el 28 % de las horas a más de 45°) y su sector dominante
+  pasaba de SE a O. Las etiquetas finales no cambiaban en ninguna zona: en
+  Bilbao manda la cabina, en Bogotá los dos puntos caen en la misma celda
+  del CAMS global y en Cali la ρ es baja en los dos.
+  Ahora se piden en `_punto_ref()`: el centroide de los sensores, o el del
+  propio sensor al analizar uno, **redondeado a `REF_POINT_GRID_DEG`**
+  (0,05° ≈ 5 km) para que los sensores cercanos compartan caché —el ciclo
+  de publicación analiza sensor a sensor y, sin redondeo, multiplicaría las
+  llamadas a Open-Meteo—. `REF_POINT_MODE=celda` vuelve al comportamiento
+  anterior. El análisis publica el punto en `reference_point`.
+  **El factor de PM contra CAMS se guarda con una base nueva,
+  `cams_sensores`**, para no mezclar dos referencias en una serie (la
+  lección del caso 8b). El detector de deriva trata toda base `cams*` como
+  modelo —con cabina manda la cabina— y, sin cabina, se pasa a la nueva en
+  cuanto tiene `DRIFT_MIN_DAYS` días; hasta entonces juzga la antigua y lo
+  dice. En la práctica solo afecta a Cali: el factor contra CAMS salía
+  vacío en las tres zonas en la semana medida (ρ < 0,5).
+
 ## [1.5.0] — 2026-11-12
 
 ### Añadido
