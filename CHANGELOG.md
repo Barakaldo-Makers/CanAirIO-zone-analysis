@@ -3,6 +3,19 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.7.1] — 2026-12-10
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **La rosa del mapa ya no tapa los sensores.** El punto del viento es el
+  centroide de los sensores redondeado a 0,05°, y en zonas con grupos
+  separados (Barakaldo y Galdakao en `ezt`) cae entre ellos: a zoom 10 la
+  rosa de 170 px tapaba los dos grupos y sus nombres. Ahora se coloca en el
+  hueco libre más cercano, buscando en 12 rumbos y varias distancias sin
+  tapar sensores, controles ni otras rosas y sin salirse del mapa, con una
+  línea punteada hasta el punto del viento. Si en el punto no estorba (zoom
+  alto), se queda en él. Se recoloca al hacer zoom o cambiar el tamaño.
+- En el móvil la rosa no pasa del 40 % del ancho del mapa.
+
 ## [1.7.0] — 2026-12-10
 
 ### Añadido

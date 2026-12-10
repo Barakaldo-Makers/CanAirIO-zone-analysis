@@ -238,8 +238,12 @@ evolución y tabla global de sensores con búsqueda y orden.
 Las rosas de frecuencia de las plataformas de redes de calidad del aire
 (openair, Carslaw y Ropkins 2012: `pollutionRose` y `windRose`), dibujadas en
 SVG por `index.html` sin librerías nuevas: en la tarjeta de cada zona y sobre
-el mapa, en `rosas.punto` (el centroide de los sensores redondeado a 0,05°),
-con un control para elegir PM2.5 / PM10 / Viento y 7 / 30 días.
+el mapa, con un control para elegir PM2.5 / PM10 / Viento y 7 / 30 días. En el
+mapa, cada rosa se refiere a `rosas.punto` (el centroide de los sensores
+redondeado a 0,05°, donde se toma el viento), pero se dibuja en el hueco libre
+más cercano con una línea punteada hasta ese punto, para no tapar los sensores
+(`colocaRosa()`: 12 rumbos × varias distancias, penalizando tapar sensores,
+controles u otras rosas y salirse del mapa). Se recoloca con el zoom.
 
 `state.json` → `zones[].rosas`:
 
