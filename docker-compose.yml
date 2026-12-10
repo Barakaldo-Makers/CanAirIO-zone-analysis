@@ -153,7 +153,11 @@ services:
       - CROSS_MIN_N=12
 
       # ── Rosa de contaminación ─────────────────────────────────────
-      - ROSE_CALM_KMH=5
+      - ROSE_CALM_KMH=5              # la nota de texto (media por sector)
+      # rosas de la web (1.7.0): % de horas por sector, ICA / Beaufort
+      - ROSA_CALMA_MS=0.5
+      - ROSA_VENTANAS_H=168,720      # 7 y 30 días
+      - ROSA_TTL=10800               # se recalculan cada 3 h
 
       # ── Publicación GitHub Pages ──────────────────────────────────
       - PUBLISH_ENABLED=1

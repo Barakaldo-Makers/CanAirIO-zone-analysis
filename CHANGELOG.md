@@ -3,6 +3,54 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.7.0] — 2026-12-10
+
+### Añadido
+- **Rosas de contaminación y de vientos para la web**, las clásicas de las
+  plataformas de gestión de redes de calidad del aire (las de `openair`:
+  `pollutionRose` y `windRose`). Hasta ahora `pollution_rose()` solo daba
+  la concentración *media* por sector (8 + calma) y la web la enseñaba como
+  una línea de texto; no había ningún dibujo.
+  - **Rosa de contaminación** (PM2.5 y PM10): cada pétalo es el % de horas
+    con viento *de* ese rumbo, apilado por las **seis categorías del ICA**
+    (Orden TEC/351/2019, metodología de la Resolución de 2-sep-2020) con
+    sus **colores oficiales del MITECO**. Se clasifica cada hora, porque es
+    lo que se puede asociar a un viento; el ICA oficial usa medias de 24 h
+    para PM, y la web lo dice. Por encima del último límite (800 / 1200
+    µg/m³) el ICA da el dato por erróneo: esas horas se cuentan aparte
+    (`horas_fuera_de_escala`) y no se pintan.
+  - **Rosa de vientos**: lo mismo con la **escala Beaufort** en m/s (OMM) y
+    los nombres de AEMET (ventolina … fresco o más).
+  - **16 sectores** de 22,5°, **calma por debajo de 0,5 m/s** en el centro;
+    pétalos y calma suman 100 %. Ventanas de **7 y 30 días**, con el viento
+    de Open-Meteo en el punto de los sensores (`_punto_ref`, como desde la
+    1.6.0) y las series limpiadas en solo lectura, sin tocar el histórico
+    ESOD. Una consulta y una petición de viento por zona cada 3 h
+    (`ROSA_TTL`): la ventana corta sale de la larga.
+  - Se publican en `state.json` como `zones[].rosas` y en el endpoint nuevo
+    **`/rosas/<geo3>`** (`?fresco=1` salta la caché).
+- **`fetch_wind_series` admite ventanas de más de 7 días** pidiendo por
+  fechas (`start_date`/`end_date`) a la Historical Forecast API. **No se ha
+  podido probar contra la API real desde el entorno de desarrollo**: si la
+  petición larga falla, las rosas publican al menos la semana y lo dejan en
+  el log (`rosas: viento de 720 h no disponible`).
+- `tests/test_rosas.py`: 22 comprobaciones (sectores, límites del ICA,
+  Beaufort, calma, suma 100, ventanas, horas de previsión fuera, petición
+  por fechas, respaldo de 7 días, caché, endpoint y publicación).
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- Las rosas, dibujadas en SVG sin librerías nuevas: en cada tarjeta de zona
+  (desplegable con PM2.5 / PM10 / Viento y 7 / 30 días, leyenda, una frase
+  con lo que dice la rosa y la letra pequeña) y **sobre el mapa**, en el
+  punto de los sensores, como las de D-Nota sobre la estación, con un
+  control para elegir la rosa. Cada pétalo enseña su porcentaje al pasar el
+  ratón, y las rosas van por debajo de los sensores para no tapar sus fichas.
+- El mapa ya no se reencuadra en cada refresco (cada 5 min): devolvía a la
+  vista mundial a quien estaba mirando una zona de cerca.
+
+### Configuración
+- `ROSA_CALMA_MS` (0.5), `ROSA_VENTANAS_H` (`168,720`), `ROSA_TTL` (10800).
+
 ## [1.6.0] — 2026-11-24
 
 ### Añadido

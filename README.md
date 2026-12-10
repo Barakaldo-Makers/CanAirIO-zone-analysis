@@ -75,8 +75,12 @@ same kind.
   of a sustained excursion. Adapted from Allka (UPC, 2025), ch. 6.
 - **Cross-sensor consensus:** each node against the median of its neighbours,
   which is how you catch a unit that has quietly drifted.
-- **Pollution rose, CAQI, sustained episodes, hourly profiles,** and
-  correlation with rain and pressure trends.
+- **Pollution and wind roses** like the ones air-quality network platforms
+  draw: % of hours per direction (16 sectors), stacked by Spanish ICA
+  category with its official colours or by Beaufort class, over 7 and 30
+  days, published for the web and drawn on the map.
+- **CAQI, sustained episodes, hourly profiles,** and correlation with rain
+  and pressure trends.
 - **Nothing disappears silently.** Any metric that does not reach the analysis
   is reported in `discarded_metrics` with the reason and the figures.
 - Optional **Telegram alerts** with persistence and hysteresis, and **static
@@ -142,7 +146,8 @@ For real stations outside a supported local network, get a free
 | `GET /analysis-sensors/<geo3>` | every sensor in a zone, individually |
 | `GET /sensors` | all sensors with their latest readings |
 | `GET /cross-validation/<geo3>` | consensus between neighbouring sensors |
-| `GET /pollution-rose/<geo3>` | concentration by wind sector |
+| `GET /pollution-rose/<geo3>` | mean concentration by wind sector |
+| `GET /rosas/<geo3>[?fresco=1]` | the web's roses: % of hours per direction, by ICA category (PM2.5, PM10) and by Beaufort class (wind), 7 and 30 days |
 | `GET /compare/<geo3>` · `/compare-official/<geo3>` | vs CAMS · vs official stations |
 | `GET /official-sources` | which reference each active zone is using |
 | `GET /openaq-debug[/<geo3>]` · `/euskadi-debug[/<geo3>]` | reference diagnostics |

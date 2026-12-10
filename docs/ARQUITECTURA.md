@@ -134,7 +134,8 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | 9 | `build_confidence()` + `merge_confidence()` | Etiqueta por métrica tomando el **mejor veredicto** (no el mejor rho); empate a favor de la cabina oficial |
 | 10 | `pm_corrections()` / `apply_malm_correction()` | Corrección PM. Jerarquía: cabina oficial > Malm (humedad) > nada. CAMS nunca se aplica. Publica `applied_*` con una sola cifra |
 | 11 | `cross_sensor_validation()` | Cada sensor vs la mediana de sus vecinos |
-| 12 | `pollution_rose()` | Concentración por sector de viento (8 sectores + calma) |
+| 12 | `pollution_rose()` | Concentración media por sector de viento (8 sectores + calma): la nota de texto |
+| 12b | `rosas_publicables()` | Rosas de la web: % de horas por sector (16) apilado por categoría del ICA o por Beaufort, 7 y 30 días. Ver «Rosas de la web» |
 | 13 | `compute_caqi()` | Índice europeo CAQI |
 | 14 | `detect_episodes()` | Períodos sostenidos sobre umbral. Solo contaminantes y ruido (`EPISODE_METRICS`): la humedad a 80 % es tiempo normal, no un episodio |
 | 15 | `hourly_profile()` / `env_correlations()` | Perfil por hora del día; correlación con lluvia y presión |
@@ -161,7 +162,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 |---|---|---|
 | CanAirIO | `influxdb.canair.io:8086` | Datos crudos de sensores |
 | Open-Meteo Forecast | `api.open-meteo.com/v1/forecast` | Meteo actual y previsión |
-| Open-Meteo Historical Forecast | `historical-forecast-api.open-meteo.com` | Viento pasado (rosa de contaminación) |
+| Open-Meteo Historical Forecast | `historical-forecast-api.open-meteo.com` | Viento pasado (rosas; más de 7 días por `start_date`/`end_date`) |
 | Open-Meteo Air Quality | `air-quality-api.open-meteo.com` | Referencia CAMS/Copernicus |
 | NASA GEOS-CF v2 | `opendap.nccs.nasa.gov/dods/gmao/geos-cf/v2` | Segundo modelo, solo lectura: validado y descartado como referencia ([`VALIDACION.md`, caso 11](VALIDACION.md#11-un-segundo-modelo-para-medir-la-incertidumbre-de-cams)). Recortes `.ascii` de un punto; sin clave |
 | Open Data Euskadi | `opendata.euskadi.eus/.../calidad_aire_2026/…` | Red vasca: 62 estaciones. `estaciones.csv` (coordenadas) + `url.txt` (URLs reales) + `datos_horarios/*.csv` |
@@ -188,7 +189,8 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 /zone-sensors/<geo3>             lista de sensores de una zona
 /sensors                         listado global de sensores
 /cross-validation/<geo3>         consenso entre sensores
-/pollution-rose/<geo3>           rosa de contaminación
+/pollution-rose/<geo3>           rosa de contaminación (media por sector)
+/rosas/<geo3>[?fresco=1]         rosas de la web (frecuencias, ICA / Beaufort)
 /compare/<geo3>                  cotejo vs CAMS
 /compare-official/<geo3>         cotejo vs estaciones oficiales
 /euskadi-debug[/<geo3>]          índice de la red vasca, selección y cobertura
@@ -230,6 +232,40 @@ La web (`index.html`) se sirve desde GitHub Pages:
 Contiene: mapa Leaflet con un marcador por sensor y flujo de viento animado,
 tarjetas por zona expandibles con el análisis de cada sensor, gráficas de
 evolución y tabla global de sensores con búsqueda y orden.
+
+### Rosas de la web (1.7.0)
+
+Las rosas de frecuencia de las plataformas de redes de calidad del aire
+(openair, Carslaw y Ropkins 2012: `pollutionRose` y `windRose`), dibujadas en
+SVG por `index.html` sin librerías nuevas: en la tarjeta de cada zona y sobre
+el mapa, en `rosas.punto` (el centroide de los sensores redondeado a 0,05°),
+con un control para elegir PM2.5 / PM10 / Viento y 7 / 30 días.
+
+`state.json` → `zones[].rosas`:
+
+```
+punto {lat, lon}   sectores [16]   calma_ms 0.5   hasta "2026-12-10T10:00Z"
+ica {categorias [6], limites {pm25 [10,20,25,50,75,800], pm10 [...]}}
+beaufort [{desde, hasta, nombre}]  (6 tramos en m/s)
+ventanas {"7d": {...}, "30d": {...}}, cada una con
+  viento {horas, calma_pct, pct[16][6]}
+  pm25 / pm10 {horas, calma_pct, calma_pct_por_tramo[6], pct[16][6],
+               horas_fuera_de_escala}
+```
+
+- `pct[s][c]` es el % del total de horas de la ventana con viento *del*
+  sector `s` y en el tramo `c`; con `calma_pct` suma 100. Sector `s` centrado
+  en `s·22,5°` (N = 348,75°…11,25°).
+- PM: media de la hora, clasificada con los límites superiores del ICA
+  (inclusive). El ICA oficial usa medias de 24 h: la web avisa de que esto no
+  es el ICA oficial. Valores sin corregir: un factor de corrección movería
+  horas de una categoría a otra, pero no cambia qué rumbos traen las
+  concentraciones más altas, que es lo que la rosa enseña.
+- Viento: Open-Meteo Historical Forecast a 10 m en `rosas.punto`; solo horas
+  ya pasadas (la API trae también la previsión de hoy).
+- Colores del ICA: los del MITECO (azul 56,162,206 · verde 50,161,94 ·
+  amarillo 241,229,73 · rojo 200,52,65 · granate 110,22,29 · morado
+  162,91,164). Beaufort: azules secuenciales.
 
 ---
 

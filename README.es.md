@@ -76,8 +76,12 @@ otros cinco del mismo estilo.
   forma parte de una excursión sostenida. Adaptado de Allka (UPC, 2025), cap. 6.
 - **Consenso entre sensores:** cada nodo contra la mediana de sus vecinos, que
   es como se detecta una unidad que ha derivado en silencio.
-- **Rosa de contaminación, CAQI, episodios sostenidos, perfiles horarios** y
-  correlación con lluvia y tendencia de presión.
+- **Rosas de contaminación y de vientos** como las de las plataformas de
+  redes de calidad del aire: % de horas por rumbo (16 sectores), apiladas por
+  categoría del ICA con sus colores oficiales o por escala Beaufort, en
+  ventanas de 7 y 30 días, publicadas para la web y dibujadas sobre el mapa.
+- **CAQI, episodios sostenidos, perfiles horarios** y correlación con lluvia
+  y tendencia de presión.
 - **Nada desaparece en silencio.** Cualquier métrica que no llegue al análisis
   se reporta en `discarded_metrics` con el motivo y las cifras.
 - **Avisos por Telegram** opcionales, con persistencia e histéresis, y salida
@@ -144,7 +148,8 @@ Para tener cabinas reales fuera de una red local soportada, saca una
 | `GET /analysis-sensors/<geo3>` | todos los sensores de una zona, uno a uno |
 | `GET /sensors` | todos los sensores con su última lectura |
 | `GET /cross-validation/<geo3>` | consenso entre sensores vecinos |
-| `GET /pollution-rose/<geo3>` | concentración por sector de viento |
+| `GET /pollution-rose/<geo3>` | concentración media por sector de viento |
+| `GET /rosas/<geo3>[?fresco=1]` | rosas de la web: % de horas por rumbo, por categoría del ICA (PM2.5, PM10) y por Beaufort (viento), 7 y 30 días |
 | `GET /compare/<geo3>` · `/compare-official/<geo3>` | vs CAMS · vs cabinas oficiales |
 | `GET /official-sources` | qué referencia usa cada zona activa |
 | `GET /openaq-debug[/<geo3>]` · `/euskadi-debug[/<geo3>]` | diagnóstico de referencias |
