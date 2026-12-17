@@ -240,7 +240,13 @@ ciclos omitidos desde el arranque 0
 - **`state.json`** — estado por zona, con el bloque `sensors[]` de cada una
   (métricas dinámicas, confianza, consenso, corrección Malm), CAQI, episodios,
   meteo y correlaciones ambientales.
-- **`history.json`** — serie histórica para las gráficas.
+- **`history.json`** — serie histórica para las gráficas: un punto por zona y
+  hora (`geo3`, `t`, `aqi`, `pm25`, `noise_db`, `status`). Si hay referencia
+  oficial de PM2.5 en esa zona y hora (medida `ref_history`), además
+  `ref_pm25` (µg/m³, media horaria), `ref_source` (proveedor) y `ref_n`
+  (cuántos proveedores tenían dato; si hay más de uno manda el orden de la
+  cadena: red vasca → OpenAQ → EEA). El cruce es por zona y hora UTC
+  (`_hora_utc()`), no por el texto de la fecha.
 - **`sensors.json`** — todos los sensores con posición (lat/lon del geohash fino),
   últimas lecturas, flags de fuera de rango y timestamp real por sensor.
 

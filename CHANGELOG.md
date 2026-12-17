@@ -3,7 +3,47 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
-## [1.8.0] — sin publicar (rama `optimizacion-p0`, 2026-12-17)
+## [1.8.1] — 2026-12-17
+
+### Corregido
+- **La referencia oficial de PM2.5 no llegaba nunca a `history.json`.**
+  `_load_ref_history()` hacía `int(p["time"])` sobre fechas RFC 3339
+  (`'2026-11-17T16:00:00Z'`): el `ValueError` vaciaba la serie entera
+  («ref_history no disponible: invalid literal for int()…» en el log). Y
+  aunque no hubiera fallado, `publish_site()` buscaba con la fecha en texto
+  del histórico de análisis: las claves no habrían coincidido nunca. Pasaba
+  desde que se añadió la serie (14-oct-2026, `5bf0cf1`): el `history.json`
+  del 17-dic a las 15:35 UTC tenía 3.604 puntos y ninguno con referencia,
+  con unos 2.200 valores horarios guardados en `ref_history`.
+  - Los dos lados se cruzan ahora por **(zona, hora UTC)** con
+    `_hora_utc()`, que acepta «Z», «+00:00», otros desplazamientos,
+    nanosegundos y epoch en segundos. `t` se publica sin cambiar.
+  - Igual que antes: media horaria de `v` por zona y proveedor, PM2.5,
+    µg/m³, 2 decimales. Los ceros cuentan, los nulos no.
+  - Una fecha ilegible se descarta sin abortar el resto; el cliente se
+    cierra siempre; una consulta fallida (`None`) se distingue de una
+    respuesta vacía (`{}`).
+  - **`ref_n`** = cuántos proveedores tenían dato en esa zona y hora
+    (normalmente 1). Si hay más de uno, se publica el primero según el
+    orden de la cadena de referencia ya documentada (red vasca → OpenAQ →
+    EEA) y no se promedian. Antes ganaba, sin regla escrita, el último por
+    orden alfabético; como no se exportaba nada, no hay salida publicada que
+    cambie.
+- Las pruebas que suplantaban `_load_ref_history` aceptan el parámetro
+  nuevo `diag`.
+
+### Añadido
+- Una línea `[ref_history]` por publicación: horas de referencia válidas,
+  fechas descartadas, cruces por zona, referencias sin punto de análisis y
+  errores. `WARNING` si hay referencia y análisis y ninguna hora coincide
+  (el fallo de hasta ahora) o si había cruces esperados y no se exportó
+  ninguno.
+- `tests/test_ref_history.py` (24): reproduce el fallo con la versión
+  anterior, cubre los formatos de fecha, cero, nulo, fecha corrupta, dos
+  zonas, dos proveedores, respuesta vacía y fallo, y comprueba el
+  `history.json` final contra el conjunto esperado calculado aparte.
+
+## [1.8.0] — 2026-12-17
 
 Primera tanda de la revisión de rendimiento (informe de DeepSeek y segunda
 revisión del 17-dic). Ningún resultado científico cambia con posiciones
