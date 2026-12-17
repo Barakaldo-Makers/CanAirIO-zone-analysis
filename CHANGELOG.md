@@ -3,6 +3,54 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.8.2] — 2026-12-17
+
+Fuentes de referencia oficial, tras revisar u33, d29 y ezt con los datos
+del servidor del 17-dic. Ningún cálculo cambia; cambia qué estaciones
+llegan a usarse.
+
+### Corregido
+- **EEA: sin lista de estaciones no había respaldo europeo.** El AQViewer
+  devolvía 503 (32 veces en 72 h) y la caché de metadatos estaba vacía:
+  vivía en `/tmp` del contenedor y cada despliegue la borraba. Así, cuando
+  OpenAQ dejó de recibir los datos alemanes (el 23-nov, las cuatro
+  estaciones de Berlín y Brandeburgo a la vez), `u33` se quedó sin
+  referencia: la EEA no llegaba a pedir datos, aunque su servicio de datos
+  sí respondía (1.547 ficheros de Alemania en 48 h, 50 de Berlín).
+  - Si la descarga falla, se usa la copia del disco aunque haya caducado
+    (las estaciones casi nunca se mueven), con un aviso.
+  - No se reintenta en cada llamada: una vez por `EEA_METADATA_RETRY` (1 h).
+  - La caché va al volumen `./cache/eea` (`EEA_CACHE_DIR=/cache/eea`); si
+    no se puede escribir, vuelve a `/tmp` con un aviso.
+  - `scripts/semilla-eea.py` genera una copia inicial a partir del
+    `stations.rds` del paquete de R EEAaq (mismas columnas que el
+    AQViewer), con el propio parser de `eea.py`. Se ejecuta en un PC
+    (~2,5 GB de RAM), no en el servidor.
+- **OpenAQ pedía estaciones muertas.** OpenAQ conserva estaciones paradas
+  hace años (en Berlín, DEBE064 desde 2021 y DEBE063 desde 2023).
+  `find_locations()` descarta las que llevan más de `OPENAQ_MAX_AGE_H`
+  (168 h) sin datos, antes del tope de `OPENAQ_MAX_LOCATIONS`.
+- **OpenAQ daba por perdidos los 429.** Ahora espera lo que digan
+  `Retry-After` o `x-ratelimit-reset` y reintenta una vez si la espera no
+  pasa de `OPENAQ_RETRY_MAX_S` (30 s).
+- **Euskadi gastaba una descarga en Munoa**, que solo mide benceno,
+  etilbenceno, ortoxileno, tolueno y meteorología. Una estación cuya
+  cabecera no trae ninguna métrica del proyecto se aparta
+  `EUSKADI_SIN_METRICAS_TTL` (24 h) y no cuenta para `EUSKADI_MAX_FETCH`.
+
+### Diferencias funcionales
+- Donde una estación muerta (OpenAQ) o sin métricas (Euskadi) ocupaba un
+  hueco, ahora puede entrar otra estación en el promedio de la referencia.
+  Con los datos de prueba: antes A y B, ahora A, B y C.
+- `u33` puede volver a tener referencia, por la EEA, si se siembra la
+  caché o vuelve el AQViewer.
+- `d29` (Cali) no cambia: OpenAQ no tiene ninguna estación oficial a menos
+  de 25 km (el máximo de su API) y la EEA solo cubre Europa; sigue con CAMS.
+
+### Añadido
+- Pruebas: `test_eea_metadatos.py` (12), `test_openaq_fuentes.py` (10),
+  `test_euskadi_sin_metricas.py` (6).
+
 ## [1.8.1] — 2026-12-17
 
 ### Corregido

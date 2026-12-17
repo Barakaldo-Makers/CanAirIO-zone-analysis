@@ -130,7 +130,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | 6 | `fetch_weather()` | Open-Meteo: temperatura, humedad, viento, **weathercode**, nubosidad, visibilidad, UV |
 | 7 | `fetch_reference()` | CAMS/Copernicus (cobertura global), pedido en `_punto_ref()`: el centroide de los sensores desde la 1.6.0 |
 | 8 | `zone_sensor_center()` | Posición real de los sensores (la celda geo3 mide 156 km). Con `mac`, la de ESE sensor |
-| 8b | `fetch_official_any()` | Cadena de referencia oficial: red vasca (por cercanía + cobertura de métricas) → OpenAQ global → EEA (Europa; respaldo de la red local) → nada |
+| 8b | `fetch_official_any()` | Cadena de referencia oficial: red vasca (por cercanía + cobertura de métricas) → OpenAQ global → EEA (Europa; respaldo de la red local) → nada. Desde la 1.8.2: la red vasca aparta 24 h las estaciones que no miden nada nuestro (Munoa); OpenAQ descarta estaciones sin datos en 7 días y espera en los 429; la EEA usa su lista de estaciones en caché (volumen `./cache/eea`) aunque haya caducado si el AQViewer no responde, y se puede sembrar con `scripts/semilla-eea.py` |
 | 9 | `build_confidence()` + `merge_confidence()` | Etiqueta por métrica tomando el **mejor veredicto** (no el mejor rho); empate a favor de la cabina oficial |
 | 10 | `pm_corrections()` / `apply_malm_correction()` | Corrección PM. Jerarquía: cabina oficial > Malm (humedad) > nada. CAMS nunca se aplica. Publica `applied_*` con una sola cifra |
 | 11 | `cross_sensor_validation()` | Cada sensor vs la mediana de sus vecinos a `<= CROSS_MAX_KM`. Posiciones: una consulta `last("geo")` de 48 h agrupada por `mac` por validación (1.8.0), sin filtrar por zona |
