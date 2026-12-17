@@ -927,6 +927,51 @@ deriva que medir, como en Cali.
 
 ---
 
+## 14. La validación cruzada consultaba posiciones dentro de los bucles
+
+**Qué pasaba.** Para saber si dos sensores son vecinos (≤ 5 km), la
+validación cruzada pedía a InfluxDB la última posición de cada uno **por
+cada sensor, hora, vecino y métrica**: dos consultas y un cliente nuevo por
+pareja y hora. Las posiciones no cambian de una hora a otra, así que eran
+miles de consultas para unas pocas decenas de distancias. Y si un sensor no
+tenía posición, `None <= 5.0` lanzaba `TypeError` y la **zona entera** se
+quedaba sin validación, no solo ese sensor.
+
+**Qué se cambió (1.8.0).** Una consulta por validación,
+`last("geo")` de las últimas 48 h agrupada por `mac` y **sin filtrar por
+zona** (si un sensor se mudó, cuenta su última posición global, como
+antes), y una distancia por pareja. Un sensor sin posición o con geohash
+inválido queda fuera de las parejas (`sin_pares`, `positions_missing`) y el
+resto se evalúa.
+
+**Cómo se comprobó.** `tests/test_validacion_cruzada.py` lleva una copia
+literal de la versión anterior (5c53a8f) y compara salidas sobre las mismas
+entradas, en un InfluxDB simulado que cuenta consultas:
+
+| Escenario (simulado) | Antes | Ahora | Salida |
+|---|---:|---:|---|
+| 10 sensores, 48 h, 2 métricas | 17.280 | 1 | idéntica |
+| 10 sensores, 168 h, 5 métricas, 10 % de huecos | 122.792 | 1 | idéntica |
+| como `ezt` (7 sensores en dos grupos a ~10 km) | 2.656 | 1 | idéntica |
+| como `d29` (10 sensores, 5 métricas, 8 % de huecos) | 36.944 | 1 | idéntica |
+| un sensor sin posición | `TypeError`: zona sin validación | 1 | el resto, igual que si ese sensor no fuera vecino de nadie |
+
+También: distancia exactamente en el umbral (vecinos) y un pelo por debajo
+(no), simetría bit a bit, huecos horarios y vecinos insuficientes
+(`sin_pares`, como antes), zona sin métricas evaluables (sin consultar
+posiciones), fallo de la consulta (no disponible, cliente cerrado).
+
+**Lo que no dice.** Son consultas contadas en un simulador, no tiempos del
+servidor: cuánto se gana en tiempo de ciclo lo dirá la línea `[métricas]`
+antes y después.
+
+**Observación, sin cambiar.** El sesgo se mide en % del consenso, y por
+debajo no puede pasar de −100 %: un sensor que lee ×5 de más sale
+`divergente`, pero uno que lee ×0,2 (cinco veces menos) y correlaciona sale
+`coherente` (sesgo −79 %). Un sensor óptico degradado lee de menos. Cambiar
+el criterio (p. ej., la razón en escala logarítmica) es una decisión
+científica aparte.
+
 ---
 
 ## Cambios en la web (`index.html`)

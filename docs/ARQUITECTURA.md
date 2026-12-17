@@ -133,7 +133,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | 8b | `fetch_official_any()` | Cadena de referencia oficial: red vasca (por cercanía + cobertura de métricas) → OpenAQ global → EEA (Europa; respaldo de la red local) → nada |
 | 9 | `build_confidence()` + `merge_confidence()` | Etiqueta por métrica tomando el **mejor veredicto** (no el mejor rho); empate a favor de la cabina oficial |
 | 10 | `pm_corrections()` / `apply_malm_correction()` | Corrección PM. Jerarquía: cabina oficial > Malm (humedad) > nada. CAMS nunca se aplica. Publica `applied_*` con una sola cifra |
-| 11 | `cross_sensor_validation()` | Cada sensor vs la mediana de sus vecinos |
+| 11 | `cross_sensor_validation()` | Cada sensor vs la mediana de sus vecinos a `<= CROSS_MAX_KM`. Posiciones: una consulta `last("geo")` de 48 h agrupada por `mac` por validación (1.8.0), sin filtrar por zona |
 | 12 | `pollution_rose()` | Concentración media por sector de viento (8 sectores + calma): la nota de texto |
 | 12b | `rosas_publicables()` | Rosas de la web: % de horas por sector (16) apilado por categoría del ICA o por Beaufort, 7 y 30 días. Ver «Rosas de la web» |
 | 13 | `compute_caqi()` | Índice europeo CAQI |
@@ -188,7 +188,7 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 /analysis-sensors/<geo3>         análisis individual de todos los sensores
 /zone-sensors/<geo3>             lista de sensores de una zona
 /sensors                         listado global de sensores
-/cross-validation/<geo3>         consenso entre sensores
+/cross-validation/<geo3>         consenso entre sensores (503 si no se pueden leer las posiciones)
 /pollution-rose/<geo3>           rosa de contaminación (media por sector)
 /rosas/<geo3>[?fresco=1]         rosas de la web (frecuencias, ICA / Beaufort)
 /compare/<geo3>                  cotejo vs CAMS
@@ -209,6 +209,27 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 /telegram/test                   prueba de envío
 /summary/daily                   fuerza el resumen diario
 ```
+
+### Métricas de ejecución (1.8.0)
+
+Cada ciclo programado, ciclo manual (`/run-cycle`), publicación manual
+(`/publish`) y resumen diario deja **una** línea en el log:
+
+```
+[métricas] ciclo 42: 312.4 s | influx 280.1 s, 1234 consultas (posicion 4,
+series_sensor 20, ...), 310 clientes, 85 escrituras (410 puntos) | externos
+12.3 s, 40 peticiones | git 4.1 s | json 0.2 s | resto 15.7 s | validaciones
+cruzadas 4 (3.2 s) | zonas 200.0 s | publicacion 110.0 s | incidencias: ... |
+ciclos omitidos desde el arranque 0
+```
+
+- Los contadores son locales al hilo: una petición manual no se mezcla con
+  el ciclo que corre a la vez, y los endpoints de consulta no cuentan.
+- `zonas`, `publicacion` y `validaciones` se solapan con `influx`/`externos`
+  (son fases del ciclo, no partes disjuntas del total).
+- Incidencias: `sin_posicion`, `geohash_invalido`, `validacion_no_disponible`,
+  `validacion_error`, `ultimas_lecturas_fallidas`.
+- Para el antes/después: `docker logs --since 6h ai-bridge 2>&1 | grep "\[métricas\]"`.
 
 ---
 

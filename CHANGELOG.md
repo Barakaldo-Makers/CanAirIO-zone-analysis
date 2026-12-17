@@ -3,6 +3,62 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.8.0] — sin publicar (rama `optimizacion-p0`, 2026-12-17)
+
+Primera tanda de la revisión de rendimiento (informe de DeepSeek y segunda
+revisión del 17-dic). Ningún resultado científico cambia con posiciones
+válidas; las diferencias que sí hay están abajo, justificadas.
+
+### Corregido
+- **El `app.py` de la 1.7.0 no estaba en el repo.** El commit de la 1.7.0
+  subió documentación y pruebas pero no `ai-bridge/app.py`: GitHub seguía
+  con el motor 1.6.0 mientras el servidor corría la 1.7.0. Sincronizado en
+  un commit aparte, sin optimizaciones.
+- **Validación cruzada: consultas de posición dentro de los bucles (P0).**
+  `cross_sensor_validation()` llamaba a `_sensor_distance()` por cada
+  sensor, hora, vecino y métrica; cada llamada abría un cliente y lanzaba
+  dos consultas `last("geo")`. Con 10 sensores, 48 h y 2 métricas, 17.280
+  consultas para 45 distancias fijas; en un InfluxDB simulado, una zona
+  como `d29` (10 sensores, 5 métricas) hacía unas 37.000-43.000 por
+  validación, y la validación se hace dos veces por ciclo. Ahora: **una
+  consulta agrupada por `mac` por validación** y una distancia por pareja.
+  Se conserva la selección (48 h sea cual sea la ventana, sin filtrar por
+  zona), el haversine, `<= CROSS_MAX_KM`, los ≥ 2 vecinos, la mediana, los
+  umbrales y las etiquetas. Cifras simuladas: no son medidas del servidor.
+- **Una posición ausente dejaba la zona entera sin validación.** `None <=
+  5.0` lanzaba `TypeError`. Ahora se excluyen las parejas de ese sensor,
+  el resto se evalúa, y la ausencia sale en `positions_missing` y en el
+  log. Si falla la consulta de posiciones entera, la validación queda «no
+  disponible» (`/cross-validation` responde 503), que no es lo mismo que
+  «sin pares». Un error inesperado se registra con traza, aparte.
+- **Resumen diario:** una zona cuya validación falla ya no se lleva por
+  delante la «Salud de la red» de las demás.
+- **`last_time` de cada sensor en `state.json` salía siempre `null`.**
+  `_sensor_last_time()` usaba `timezone.utc` sin importar `timezone`; el
+  `NameError` se tragaba. Además consultaba 1.152 h (48 días) por sensor y
+  no cerraba el cliente cuando encontraba dato. Ahora sale del mismo mapa
+  que la tabla de sensores (`_ultimas_lecturas()`: PM2.5 y, si no hay,
+  ruido; dos consultas agrupadas por publicación), asociado por MAC. Un
+  sensor que no esté en el mapa sale `null`. `sensors.json` no cambia.
+
+### Añadido
+- **Métricas de ejecución:** una línea `[métricas]` por ciclo, ciclo
+  manual, publicación manual y resumen diario, con tiempo total y reparto
+  (InfluxDB por categoría de consulta, clientes, escrituras y puntos;
+  proveedores externos; json; git; resto), validaciones, incidencias y
+  ciclos omitidos por el planificador. Para medir antes y después.
+- Pruebas: `test_metricas.py` (17), `test_validacion_cruzada.py` (27, con
+  una copia literal de la versión anterior para comparar salidas) y
+  `test_last_time.py` (12).
+
+### Diferencias funcionales (justificadas)
+- `cross_sensor.positions_missing`: clave nueva, **solo** cuando falta
+  alguna posición. Con todas bien, la salida es idéntica a la de antes.
+- Zonas que antes perdían la validación entera por una posición ausente
+  ahora la tienen, salvo para ese sensor (`sin_pares`).
+- `last_time` de las fichas de sensor: de `null` siempre a la hora real
+  (formato RFC 3339 con «Z», el mismo de `sensors.json`).
+
 ## [1.7.1] — 2026-12-10
 
 ### Web (repo `CanAirIO-analysis`, `index.html`)
