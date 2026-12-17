@@ -41,6 +41,7 @@ Endpoints:
 import os
 import json
 import math
+import re
 import time
 import datetime as _dt
 import logging
@@ -3926,9 +3927,72 @@ def _read_metrics_conf(p):
         return {}
 
 
-def _load_ref_history(days):
-    """{geo3: {epoch_s: {pm25, source, n}}} desde ref_history."""
-    out = {}
+# Orden de la cadena de referencia oficial de fetch_official_any(): red
+# vasca -> OpenAQ -> EEA. Se reutiliza para elegir valor si en una misma zona
+# y hora hay dato de más de un proveedor (no es una regla científica nueva:
+# es la preferencia que ya aplica la cadena al elegir referencia).
+_ORDEN_PROVEEDOR_REF = ("euskadi", "openaq", "eea")
+
+
+def _hora_utc(t):
+    """
+    Clave horaria común para cruzar series: segundos Unix de la hora UTC en
+    punto. Acepta RFC 3339 con «Z», «+00:00» u otro desplazamiento (con o sin
+    fracción de segundo, que InfluxDB da hasta en nanosegundos) y epoch en
+    segundos (int o texto de dígitos). Devuelve None si no se puede
+    interpretar, o si la fecha no lleva zona horaria (ambigua).
+    """
+    if t is None or isinstance(t, bool):
+        return None
+    try:
+        if isinstance(t, (int, float)):
+            v = int(t)
+        else:
+            txt = str(t).strip()
+            if re.fullmatch(r"-?\d{1,11}", txt):
+                v = int(txt)
+            else:
+                if txt.endswith(("Z", "z")):
+                    txt = txt[:-1] + "+00:00"
+                txt = re.sub(r"(\.\d{6})\d+", r"\1", txt)   # ns -> µs
+                d = _dt.datetime.fromisoformat(txt)
+                if d.tzinfo is None:
+                    return None
+                v = int(d.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v - (v % 3600)
+
+
+def _load_ref_history(days, diag=None):
+    """
+    Serie horaria de la referencia oficial de PM2.5 por zona, desde la medida
+    "ref_history" de la BD de análisis:
+
+        {geo3: {hora_utc: {"pm25": µg/m³ (2 decimales), "source": proveedor,
+                           "n": proveedores con dato esa hora}}}
+
+    'hora_utc' es la clave de _hora_utc(): la misma que publish_site() calcula
+    para cada punto del histórico de análisis, así que el cruce no depende de
+    cómo venga escrita la fecha. (Hasta la 1.8.0 aquí se hacía int() sobre una
+    fecha RFC 3339: la excepción vaciaba la serie entera y ningún punto de
+    history.json llevó nunca referencia.)
+
+    Media horaria de "v" por zona y proveedor, como antes. Los ceros cuentan;
+    los nulos no. Una fecha que no se puede leer se descarta sin abortar el
+    resto. Si en una zona y hora hay más de un proveedor, se publica el primero
+    según _ORDEN_PROVEEDOR_REF (los demás, por orden alfabético) y "n" dice
+    cuántos tenían dato: no se promedian.
+
+    Devuelve None si la consulta falla (distinto de {}: respuesta vacía).
+    'diag', si se pasa, recibe: estado (ok | vacia | error), horas_validas,
+    fechas_descartadas, valores_nulos y error.
+    """
+    d = diag if diag is not None else {}
+    d.update(estado="error", horas_validas=0, fechas_descartadas=0,
+             valores_nulos=0, error=None)
+    por_hora = {}
+    c = None
     try:
         c = _esod_db()
         w = f'WHERE time > now() - {days}d AND "metric" = \'pm25\''
@@ -3940,18 +4004,84 @@ def _load_ref_history(days):
             g = tags["geo3"]
             prov = tags.get("provider") or "oficial"
             for p in pts:
-                t = int(p["time"])
                 v = p.get("v")
                 if v is None:
+                    d["valores_nulos"] += 1
                     continue
-                entry = out.setdefault(g, {}).setdefault(t, {})
-                entry["pm25"] = round(float(v), 2)
-                entry["source"] = prov
-                entry["n"] = entry.get("n", 0) + 1
-        c.close()
+                k = _hora_utc(p.get("time"))
+                if k is None:
+                    d["fechas_descartadas"] += 1
+                    continue
+                try:
+                    por_hora.setdefault(g, {}).setdefault(k, {})[prov] = float(v)
+                except (TypeError, ValueError):
+                    d["valores_nulos"] += 1
     except Exception as e:
+        d.update(estado="error", error=f"{type(e).__name__}: {e}")
+        _metr_suma("incidencias", "ref_history_error")
         log.warning("ref_history no disponible: %s", e)
+        return None
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _orden(prov):
+        return ((_ORDEN_PROVEEDOR_REF.index(prov), "")
+                if prov in _ORDEN_PROVEEDOR_REF
+                else (len(_ORDEN_PROVEEDOR_REF), prov))
+
+    out = {}
+    for g, horas in por_hora.items():
+        for k, provs in horas.items():
+            elegido = min(provs, key=_orden)
+            out.setdefault(g, {})[k] = {"pm25": round(provs[elegido], 2),
+                                        "source": elegido, "n": len(provs)}
+    d["horas_validas"] = sum(len(h) for h in out.values())
+    d["estado"] = "ok" if out else "vacia"
     return out
+
+
+def _diagnostico_ref(diag, ref_hist, claves_analisis, points, t_invalidas=0):
+    """
+    Una línea por publicación sobre el cruce del histórico con la referencia:
+    horas de referencia válidas, fechas descartadas, coincidencias por zona,
+    referencias sin punto de análisis y errores. Avisa (WARNING) si había
+    coincidencias esperadas y no se exportó ninguna, o si hay referencia pero
+    ninguna hora coincide (lo que pasaba hasta la 1.8.0). Devuelve el resumen.
+    """
+    claves_ref = {(g, k) for g, horas in (ref_hist or {}).items() for k in horas}
+    esperadas = claves_ref & claves_analisis
+    por_zona = collections.Counter(p["geo3"] for p in points
+                                   if p.get("ref_pm25") is not None)
+    exportadas = sum(por_zona.values())
+    resumen = {
+        "estado": diag.get("estado"), "error": diag.get("error"),
+        "horas_validas": diag.get("horas_validas", 0),
+        "fechas_descartadas": diag.get("fechas_descartadas", 0),
+        "esperadas": len(esperadas), "exportadas": exportadas,
+        "por_zona": dict(sorted(por_zona.items())),
+        "ref_sin_punto": len(claves_ref - claves_analisis),
+        "t_analisis_invalidas": t_invalidas,
+    }
+    zonas = ", ".join(f"{g} {n}" for g, n in resumen["por_zona"].items()) or "ninguna"
+    log.info("[ref_history] %s: %d horas de referencia válidas, %d fechas "
+             "descartadas | cruzadas %d de %d esperadas (%s) | referencia sin "
+             "punto de análisis %d | horas de análisis ilegibles %d%s",
+             resumen["estado"], resumen["horas_validas"],
+             resumen["fechas_descartadas"], exportadas, len(esperadas), zonas,
+             resumen["ref_sin_punto"], t_invalidas,
+             f" | error: {resumen['error']}" if resumen["error"] else "")
+    if esperadas and not exportadas:
+        log.warning("[ref_history] había %d horas de referencia que cruzar y "
+                    "no se exportó ninguna", len(esperadas))
+    elif claves_ref and claves_analisis and not esperadas:
+        log.warning("[ref_history] hay %d horas de referencia y %d de análisis "
+                    "pero ninguna coincide: ¿claves o ventanas distintas?",
+                    len(claves_ref), len(claves_analisis))
+    return resumen
 
 
 def publish_site():
@@ -4027,9 +4157,14 @@ def publish_site():
             f'mean("db_last") AS noise_db, mean("status_code") AS status '
             f'FROM "{ANALYSIS_MEAS}" WHERE time > now() - {publisher.HISTORY_DAYS}d '
             f'GROUP BY "geo3", time(1h) fill(none)')
-        # Serie de referencia oficial por zona (issue #4)
-        ref_hist = _load_ref_history(publisher.HISTORY_DAYS)
+        # Serie de referencia oficial por zona (issue #4). Se cruza por
+        # (zona, hora UTC) con _hora_utc() en los dos lados; "t" se publica
+        # tal como viene de InfluxDB, sin cambiar su formato.
+        ref_diag = {}
+        ref_hist = _load_ref_history(publisher.HISTORY_DAYS, diag=ref_diag)
         points = []
+        claves_analisis = set()
+        t_invalidas = 0
         for (mname, tags), pts in hist.items():
             if not tags:
                 continue
@@ -4040,13 +4175,19 @@ def publish_site():
                       "noise_db": _r(p.get("noise_db")),
                       "status": _r(p.get("status"))}
                 # Añadir referencia si existe para esta zona y hora
-                ref_entry = ref_hist.get(g, {}).get(p["time"])
-                if ref_entry:
-                    pt["ref_pm25"] = ref_entry.get("pm25")
-                    pt["ref_source"] = ref_entry.get("source", "oficial")
-                    pt["ref_n"] = ref_entry.get("n", 0)
+                k = _hora_utc(p.get("time"))
+                if k is None:
+                    t_invalidas += 1
+                else:
+                    claves_analisis.add((g, k))
+                    ref_entry = (ref_hist or {}).get(g, {}).get(k)
+                    if ref_entry:
+                        pt["ref_pm25"] = ref_entry.get("pm25")
+                        pt["ref_source"] = ref_entry.get("source", "oficial")
+                        pt["ref_n"] = ref_entry.get("n", 0)
                 points.append(pt)
         c.close()
+        _diagnostico_ref(ref_diag, ref_hist, claves_analisis, points, t_invalidas)
         # análisis individual por sensor dentro de cada zona
         nombres = _sensor_names()
         # última lectura de cada sensor: UNA lectura para todo (fichas de

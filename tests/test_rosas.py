@@ -214,7 +214,7 @@ class CliFalso:
 
 EXPORT = {}
 app.analysis_db_client = lambda: CliFalso()
-app._load_ref_history = lambda dias: {}
+app._load_ref_history = lambda dias, diag=None: {}
 app._sensor_names = lambda: {}
 app.zone_sensors = lambda g: []
 app.zone_statistics = lambda g, h, mac=None: None
