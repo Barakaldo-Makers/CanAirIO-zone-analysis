@@ -44,6 +44,10 @@ import math
 import time
 import datetime as _dt
 import logging
+import threading
+import contextlib
+import collections
+import urllib.parse
 import requests
 import numpy as np
 from scipy import stats as sps
@@ -271,11 +275,161 @@ def geohash_center(gh):
             even = not even
     return (lat_lo + lat_hi) / 2, (lon_lo + lon_hi) / 2
 
+# ── Métricas de ejecución (1.8.0) ────────────────────────────────────────────
+# Para medir antes de optimizar: cada ejecución (ciclo programado, resumen
+# diario, publicación o ciclo manual) acumula tiempos y consultas y los
+# escribe en UNA línea de log al terminar, con el prefijo "[métricas]".
+# Los contadores son locales al hilo: lo que hace una petición manual no se
+# mezcla con el ciclo que corre a la vez, y fuera de esas ejecuciones (los
+# endpoints de consulta) no se cuenta nada. No cambia ningún resultado.
+#   influx   consultas y escrituras a InfluxDB, por categoría
+#   externos peticiones HTTP a cualquier otro sitio (Open-Meteo, CAMS, ...)
+#   git/json fases de publisher
+#   resto    lo demás: cálculo local
+_metr = threading.local()
+_ciclos_omitidos = {"n": 0}
+
+
+def _metr_suma(grupo, clave, n=1):
+    d = getattr(_metr, "d", None)
+    if d is not None:
+        d[grupo][clave] += n
+
+
+@contextlib.contextmanager
+def _metricas(nombre):
+    """Abre la contabilidad de una ejecución y la vuelca al terminar, también
+    si falla. Si ya hay una abierta en este hilo (publish_site dentro del
+    ciclo), no abre otra: devuelve la misma."""
+    d = getattr(_metr, "d", None)
+    if d is not None:
+        yield d
+        return
+    d = {"nombre": nombre, "consultas": collections.Counter(),
+         "escrituras": collections.Counter(), "clientes": collections.Counter(),
+         "externos": collections.Counter(), "incidencias": collections.Counter(),
+         "fases": collections.defaultdict(float), "n": collections.Counter()}
+    _metr.d = d
+    t0 = time.perf_counter()
+    try:
+        yield d
+    finally:
+        _metr.d = None
+        try:
+            log.info(_metricas_linea(d, time.perf_counter() - t0))
+        except Exception as e:                      # la medida nunca tumba nada
+            log.warning("[métricas] no se pudo resumir %s: %s", nombre, e)
+
+
+@contextlib.contextmanager
+def _fase(nombre):
+    """Suma el tiempo de un bloque a la fase 'nombre' de la ejecución abierta."""
+    d = getattr(_metr, "d", None)
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        if d is not None:
+            d["fases"][nombre] += time.perf_counter() - t
+            d["n"][nombre] += 1
+
+
+def _metricas_linea(d, total):
+    f, c = d["fases"], d["consultas"]
+    medido = f["influx"] + f["externos"] + f["git"] + f["json"]
+    cats = ", ".join(f"{k} {v}" for k, v in c.most_common())
+    linea = (f"[métricas] {d['nombre']}: {total:.1f} s"
+             f" | influx {f['influx']:.1f} s, {sum(c.values())} consultas"
+             f" ({cats or 'ninguna'}), {d['clientes']['creados']} clientes,"
+             f" {d['escrituras']['llamadas']} escrituras"
+             f" ({d['escrituras']['puntos']} puntos)"
+             f" | externos {f['externos']:.1f} s, {d['externos']['peticiones']} peticiones"
+             f" | git {f['git']:.1f} s | json {f['json']:.1f} s"
+             f" | resto {max(0.0, total - medido):.1f} s")
+    if d["n"]["validacion"]:
+        linea += (f" | validaciones cruzadas {d['n']['validacion']}"
+                  f" ({f['validacion']:.1f} s)")
+    for k in ("zonas", "publicacion"):
+        if d["n"][k]:
+            linea += f" | {k} {f[k]:.1f} s"
+    if d["incidencias"]:
+        linea += " | incidencias: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(d["incidencias"].items()))
+    linea += f" | ciclos omitidos desde el arranque {_ciclos_omitidos['n']}"
+    return linea
+
+
+def _categoria_consulta(q, bd):
+    ql = q.lower()
+    if "show databases" in ql:
+        return "show_databases"
+    if bd == ANALYSIS_DB:
+        return "bd_analisis"
+    if 'last("geo")' in ql:
+        return "posicion"
+    if 'last("name_1")' in ql:
+        return "nombres"
+    if 'group by time(1h), "mac"' in ql:
+        return "series_sensor"
+    if "group by time(" in ql:
+        return "series"
+    if "last(" in ql:
+        return "ultimas"
+    return "otras"
+
+
+class _ClienteContado(InfluxDBClient):
+    """InfluxDBClient que apunta consultas, escrituras y tiempo en las
+    métricas de la ejecución abierta. Sin ejecución abierta, es el normal."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        _metr_suma("clientes", "creados")
+
+    def query(self, query, *a, **k):
+        _metr_suma("consultas", _categoria_consulta(str(query), self._database))
+        with _fase("influx"):
+            return super().query(query, *a, **k)
+
+    def write_points(self, points, *a, **k):
+        _metr_suma("escrituras", "llamadas")
+        try:
+            _metr_suma("escrituras", "puntos", len(points))
+        except TypeError:
+            pass
+        with _fase("influx"):
+            return super().write_points(points, *a, **k)
+
+
+# Peticiones HTTP a terceros: se mide envolviendo requests.Session.request,
+# que es por donde pasan requests.get/post y los módulos de referencias. Las
+# de InfluxDB pasan también por ahí, pero ya se cuentan arriba: se excluyen.
+_request_original = requests.Session.request
+
+
+def _request_medido(self, method, url, *a, **k):
+    if getattr(_metr, "d", None) is None:
+        return _request_original(self, method, url, *a, **k)
+    try:
+        u = urllib.parse.urlsplit(str(url))
+        es_influx = (u.hostname == INFLUX_HOST and (u.port or 80) == int(INFLUX_PORT))
+    except Exception:
+        es_influx = False
+    if es_influx:
+        return _request_original(self, method, url, *a, **k)
+    _metr_suma("externos", "peticiones")
+    with _fase("externos"):
+        return _request_original(self, method, url, *a, **k)
+
+
+requests.Session.request = _request_medido
+
+
 # ── InfluxDB ─────────────────────────────────────────────────────────────────
 def influx_client():
-    return InfluxDBClient(host=INFLUX_HOST, port=INFLUX_PORT,
-                          username=INFLUX_USER, password=INFLUX_PASS or None,
-                          database=INFLUX_DB)
+    return _ClienteContado(host=INFLUX_HOST, port=INFLUX_PORT,
+                           username=INFLUX_USER, password=INFLUX_PASS or None,
+                           database=INFLUX_DB)
 
 def active_zones(hours=None):
     """Zonas geo3 con datos en la ventana reciente, ordenadas por nº de puntos."""
@@ -2969,10 +3123,12 @@ def zone_statistics(geo3, hours, mac=None):
     # Mejoras 1 y 3 (solo a nivel de ZONA, no por sensor individual)
     if mac is None:
         try:
-            cross = cross_sensor_validation(geo3, hours)
+            with _fase("validacion"):
+                cross = cross_sensor_validation(geo3, hours)
             if cross:
                 result["cross_sensor"] = cross
         except Exception as e:
+            _metr_suma("incidencias", "validacion_no_disponible")
             log.warning("validacion cruzada no disponible para %s: %s", geo3, e)
         try:
             rose = pollution_rose(geo3, hours, series_clean,
@@ -3136,9 +3292,9 @@ def rules_summary(zs, weather):
 _STATUS_CODE = {"ok": 0.0, "warning": 1.0, "critical": 2.0}
 
 def analysis_db_client():
-    c = InfluxDBClient(host=INFLUX_HOST, port=INFLUX_PORT,
-                       username=INFLUX_USER, password=INFLUX_PASS or None,
-                       database=ANALYSIS_DB)
+    c = _ClienteContado(host=INFLUX_HOST, port=INFLUX_PORT,
+                        username=INFLUX_USER, password=INFLUX_PASS or None,
+                        database=ANALYSIS_DB)
     if ANALYSIS_DB not in [d["name"] for d in c.get_list_database()]:
         log.info("Creando base de datos de historico '%s'", ANALYSIS_DB)
         c.create_database(ANALYSIS_DB)
@@ -3352,6 +3508,12 @@ def maybe_alert_critical(result):
 
 
 def daily_summary():
+    """Resumen diario, con su propia línea de métricas (ver _metricas)."""
+    with _metricas("resumen diario"):
+        return _daily_summary()
+
+
+def _daily_summary():
     """
     Resumen diario ampliado: estado por zona, CAQI, tiempo, episodios,
     fiabilidad de sensores, tendencias vs ayer y cobertura global.
@@ -3866,18 +4028,21 @@ def publish_site():
                     z["rosas"] = ro
             except Exception as e:
                 log.warning("rosas no disponibles para %s: %s", g, e)
-        publisher.export_json(zones, points,
-                              meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
+        with _fase("json"):
+            publisher.export_json(zones, points,
+                                  meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
         # listado completo de sensores CanAirIO activos
         try:
             sensors = collect_sensors()
-            publisher.export_sensors(
-                sensors,
-                ranges={m: list(i["range"]) for m, i in METRICS.items()
-                        if i.get("range")})
+            with _fase("json"):
+                publisher.export_sensors(
+                    sensors,
+                    ranges={m: list(i["range"]) for m, i in METRICS.items()
+                            if i.get("range")})
         except Exception as e:
             log.warning("no pude exportar sensors.json: %s", e)
-        publisher.git_publish()
+        with _fase("git"):
+            publisher.git_publish()
         return len(zones), len(points)
     except Exception as e:
         log.error("publish_site fallo: %s", e)
@@ -5094,14 +5259,16 @@ def compare_endpoint(geo3):
 
 @app.route("/publish")
 def publish_endpoint():
-    nz, npts = publish_site()
+    with _metricas("publicación manual"):
+        nz, npts = publish_site()
     return jsonify({"published": bool(nz or npts), "zones": nz, "points": npts,
                     "enabled": publisher.PUBLISH_ENABLED})
 
 @app.route("/run-cycle")
 def run_cycle_endpoint():
     """Dispara el ciclo de analisis ahora (analiza zonas, guarda historico, avisa)."""
-    scheduled_analysis()
+    with _metricas("ciclo manual"):
+        scheduled_analysis()
     return jsonify({"triggered": True})
 
 @app.route("/telegram/test")
@@ -5124,6 +5291,11 @@ def scheduled_analysis():
     Tier 3 (< TIER3_HOURS): solo estadística, sin meteo ni rosa, cada 6 ciclos.
     Tier 4 (históricas): una vez al día, solo estadística.
     """
+    with _metricas("ciclo") as m:
+        _ciclo(m)
+
+
+def _ciclo(m):
     try:
         all_z = all_zones_tiered()
         if not all_z:
@@ -5131,6 +5303,7 @@ def scheduled_analysis():
             return
         cycle_n = getattr(scheduled_analysis, "_cycle", 0) + 1
         scheduled_analysis._cycle = cycle_n
+        m["nombre"] += f" {cycle_n}"
 
         t1 = [z for z in all_z if z["tier"] == 1]
         t2 = [z for z in all_z if z["tier"] == 2 and cycle_n % 2 == 0]
@@ -5141,35 +5314,46 @@ def scheduled_analysis():
         log.info("[AI] ciclo %d: %d zonas tier1, %d tier2, %d tier3, %d tier4 (históric.)",
                  cycle_n, len(t1), len(t2), len(t3), len(t4))
 
-        for z in to_process:
-            g = z["geo3"]; tier = z["tier"]
-            try:
-                # tier 3: análisis reducido (sin meteo ni rosa para ahorrar peticiones)
-                r = analyze_zone_full(g, DEFAULT_HOURS,
-                                      skip_weather=(tier >= 3 and TIER3_NO_WEATHER))
-                if not r:
-                    continue
-                store_analysis(r)
-                maybe_alert_critical(r)
-                log.info("[AI][%s] tier=%d status=%s AQI=%s alertas=%d",
-                         g, tier, r.get("status", "?"),
-                         r.get("air_quality_index", "?"),
-                         len(r.get("alerts", [])))
-            except Exception as e:
-                log.error("[AI][%s] error: %s", g, e)
+        with _fase("zonas"):
+            for z in to_process:
+                g = z["geo3"]; tier = z["tier"]
+                try:
+                    # tier 3: análisis reducido (sin meteo ni rosa para ahorrar peticiones)
+                    r = analyze_zone_full(g, DEFAULT_HOURS,
+                                          skip_weather=(tier >= 3 and TIER3_NO_WEATHER))
+                    if not r:
+                        continue
+                    store_analysis(r)
+                    maybe_alert_critical(r)
+                    log.info("[AI][%s] tier=%d status=%s AQI=%s alertas=%d",
+                             g, tier, r.get("status", "?"),
+                             r.get("air_quality_index", "?"),
+                             len(r.get("alerts", [])))
+                except Exception as e:
+                    log.error("[AI][%s] error: %s", g, e)
 
         if publisher.PUBLISH_ENABLED:
-            nz, npts = publish_site()
+            with _fase("publicacion"):
+                nz, npts = publish_site()
             log.info("[publisher] %d zonas, %d puntos historicos", nz, npts)
     except Exception as e:
         log.error("[AI] ciclo fallido: %s", e)
 
 if __name__ == "__main__":
     from datetime import datetime, timedelta
+    from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
     sch = BackgroundScheduler()
     sch.add_job(scheduled_analysis, "interval", seconds=ANALYSIS_INTERVAL,
                 next_run_time=datetime.now() + timedelta(seconds=15))
     sch.add_job(daily_summary, "cron", hour=DAILY_SUMMARY_HOUR, minute=0)
+
+    def _ciclo_omitido(ev):
+        # el ciclo anterior seguía en marcha (max_instances=1) o no se pudo
+        # lanzar a su hora: si pasa, el ciclo dura más que ANALYSIS_INTERVAL
+        _ciclos_omitidos["n"] += 1
+        log.warning("[métricas] ejecución omitida de %s (%d desde el arranque)",
+                    ev.job_id, _ciclos_omitidos["n"])
+    sch.add_listener(_ciclo_omitido, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
     sch.start()
     log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo=%ds | "
              "tiers=%d/%d/%dh | historico=%s | telegram=%s | resumen=%02d:00",
