@@ -2119,33 +2119,86 @@ CROSS_MIN_N = int(os.getenv("CROSS_MIN_N", "12"))
 # geo3 = 3 chars ≈ 156 km; nodos a 20 km no miden el mismo aire.
 CROSS_MAX_KM = float(os.getenv("CROSS_MAX_KM", "5.0"))
 
-def _sensor_distance(mac_a, mac_b):
-    """Distancia haversine entre dos sensores por su posición geo (7 chars)."""
+class ValidacionNoDisponible(RuntimeError):
+    """La validación cruzada no se puede hacer: falla la consulta de
+    posiciones. No es lo mismo que «no hay pares» (eso es una respuesta)."""
+
+
+def _distancia_km(p1, p2):
+    """Haversine entre dos (lat, lon) en grados, R = 6371 km. Misma expresión
+    que tenía _sensor_distance(): da los mismos valores, bit a bit."""
+    (la1, lo1), (la2, lo2) = p1, p2
+    R = 6371.0
+    dla, dlo = math.radians(la2 - la1), math.radians(lo2 - lo1)
+    a = math.sin(dla/2)**2 + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) * math.sin(dlo/2)**2
+    return 2 * R * math.asin(math.sqrt(a))
+
+
+_POS_LOTE = 50      # MAC por consulta de posiciones (una zona tiene ~10)
+
+
+def _posiciones_sensores(macs):
+    """
+    Última posición de cada MAC: last("geo") de las últimas 48 h, agrupado por
+    "mac". Es la misma selección que hacía la consulta individual por sensor
+    (1.7.0 y anteriores): ventana de 48 h sea cual sea la del análisis, y SIN
+    filtrar por zona, así que si un sensor cambió de zona cuenta su última
+    posición global. Una consulta por cada _POS_LOTE MAC, no una por pareja.
+
+    Devuelve (posiciones {mac: (lat, lon)}, malas {mac: motivo}), con motivo
+    "sin_posicion" (ningún geo en 48 h) o "geohash_invalido".
+    Si la consulta falla, lanza ValidacionNoDisponible.
+    """
+    macs = list(dict.fromkeys(macs))
+    pos, malas = {}, {}
+    c = None
     try:
         c = influx_client()
-        positions = {}
-        for mac in (mac_a, mac_b):
+        for i in range(0, len(macs), _POS_LOTE):
+            lote = macs[i:i + _POS_LOTE]
+            cond = " OR ".join(
+                "\"mac\" = '%s'" % str(m).replace("\\", "\\\\").replace("'", "\\'")
+                for m in lote)
             q = (f'SELECT last("geo") AS geo FROM "{MEASUREMENT}" '
-                 f'WHERE "mac" = \'{mac}\' AND time > now() - 48h')
-            res = c.query(q)
-            for (_m, _t), pts in res.items():
-                p0 = next(iter(pts), {})
-                g = p0.get("geo")
-                if g:
-                    try:
-                        positions[mac] = geohash_center(g)
-                    except Exception:
-                        pass
-        c.close()
-        if mac_a not in positions or mac_b not in positions:
-            return None
-        (la1, lo1), (la2, lo2) = positions[mac_a], positions[mac_b]
-        R = 6371.0
-        dla, dlo = math.radians(la2 - la1), math.radians(lo2 - lo1)
-        a = math.sin(dla/2)**2 + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) * math.sin(dlo/2)**2
-        return 2 * R * math.asin(math.sqrt(a))
-    except Exception:
-        return None
+                 f'WHERE ({cond}) AND time > now() - 48h GROUP BY "mac"')
+            for (_m, tags), pts in c.query(q).items():
+                mac = (tags or {}).get("mac")
+                if mac not in lote:
+                    continue
+                g = next(iter(pts), {}).get("geo")
+                if not g:
+                    continue
+                try:
+                    pos[mac] = geohash_center(g)
+                except Exception:
+                    malas[mac] = "geohash_invalido"
+    except Exception as e:
+        raise ValidacionNoDisponible(
+            f"consulta de posiciones fallida: {type(e).__name__}: {e}") from e
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+    for m in macs:
+        if m not in pos and m not in malas:
+            malas[m] = "sin_posicion"
+    return pos, malas
+
+
+def _vecinos(pos, macs):
+    """Vecinos de cada MAC a <= CROSS_MAX_KM. Una distancia por pareja no
+    ordenada y relación simétrica; un sensor sin posición no tiene vecinos
+    ni es vecino de nadie."""
+    vec = {m: set() for m in macs}
+    con_pos = [m for m in macs if m in pos]
+    for i, a in enumerate(con_pos):
+        for b in con_pos[i + 1:]:
+            if _distancia_km(pos[a], pos[b]) <= CROSS_MAX_KM:
+                vec[a].add(b)
+                vec[b].add(a)
+    return vec
 
 
 def cross_sensor_validation(geo3, hours):
@@ -2168,6 +2221,20 @@ def cross_sensor_validation(geo3, hours):
                  if len(macs) >= CROSS_MIN_SENSORS]
     if not evaluated:
         return None
+    # Posiciones y vecinos UNA vez por validación (P0, 1.8.0). Antes se
+    # consultaban dos posiciones por pareja, hora y métrica: ~43.000 consultas
+    # por validación en una zona de 10 sensores, para 45 distancias fijas.
+    participantes = list(dict.fromkeys(
+        mac for m in evaluated for mac in metric_sensors[m]))
+    pos, sin_pos = _posiciones_sensores(participantes)
+    if sin_pos:
+        for motivo in sin_pos.values():
+            _metr_suma("incidencias", motivo)
+        log.info("validacion cruzada %s: %d sensor(es) sin posicion valida, "
+                 "fuera de las parejas: %s", geo3, len(sin_pos),
+                 ", ".join(f"{names.get(k, k[-6:])} ({v})"
+                           for k, v in sin_pos.items()))
+    vecinos = _vecinos(pos, participantes)
     sensors_out = {}
     notes = []
     for m in evaluated:
@@ -2178,7 +2245,7 @@ def cross_sensor_validation(geo3, hours):
             for h, v in mine.items():
                 others = [data[o][m][h] for o in macs
                           if o != mac and h in data[o][m]
-                          and _sensor_distance(mac, o) <= CROSS_MAX_KM]
+                          and o in vecinos[mac]]
                 if len(others) >= 2:      # consenso necesita >=2 vecinos
                     pairs.append((v, float(np.median(others))))
             if len(pairs) < CROSS_MIN_N:
@@ -2239,9 +2306,16 @@ def cross_sensor_validation(geo3, hours):
                     notes.append(f"{s['name']}: {lbl} divergente del consenso "
                                  f"local (rho={det.get('rho_consenso')}, "
                                  f"sesgo {det.get('bias_pct')}%)")
-    return {"metrics_evaluated": evaluated, "min_sensors": CROSS_MIN_SENSORS,
-            "sensors": sensors_out, "notes": notes or None,
-            "excluded": _cross_excluded(data, sensors_out, names) or None}
+    out = {"metrics_evaluated": evaluated, "min_sensors": CROSS_MIN_SENSORS,
+           "sensors": sensors_out, "notes": notes or None,
+           "excluded": _cross_excluded(data, sensors_out, names) or None}
+    if sin_pos:
+        # solo si hay alguno: con todas las posiciones bien, la salida es la
+        # de siempre
+        out["positions_missing"] = {
+            k: {"name": names.get(k, k[-6:]), "reason": v}
+            for k, v in sin_pos.items()}
+    return out
 
 
 def _cross_excluded(data, sensors_out, names):
@@ -3127,9 +3201,14 @@ def zone_statistics(geo3, hours, mac=None):
                 cross = cross_sensor_validation(geo3, hours)
             if cross:
                 result["cross_sensor"] = cross
-        except Exception as e:
+        except ValidacionNoDisponible as e:
             _metr_suma("incidencias", "validacion_no_disponible")
             log.warning("validacion cruzada no disponible para %s: %s", geo3, e)
+        except Exception as e:
+            # un fallo de programación no debe pasar por falta de datos
+            _metr_suma("incidencias", "validacion_error")
+            log.error("validacion cruzada de %s: error inesperado: %s",
+                      geo3, e, exc_info=True)
         try:
             rose = pollution_rose(geo3, hours, series_clean,
                                   lat=plat, lon=plon)
@@ -3619,7 +3698,12 @@ def _daily_summary():
             for z in (all_zones_tiered() or [])[:6]:
                 if z["tier"] != 1:
                     continue
-                cross = cross_sensor_validation(z["geo3"], 24)
+                try:
+                    cross = cross_sensor_validation(z["geo3"], 24)
+                except Exception as e:
+                    log.warning("resumen: validacion cruzada de %s no "
+                                "disponible: %s", z["geo3"], e)
+                    continue
                 for n in ((cross or {}).get("notes") or [])[:2]:
                     health.append(f"  \U0001F527 {n}")
             if health:
@@ -4204,6 +4288,8 @@ def cross_validation_endpoint(geo3):
             return jsonify({"error": f"menos de {CROSS_MIN_SENSORS} sensores "
                             f"comparables en {geo3}"}), 404
         return jsonify({"geo3": geo3, "hours": hours, **out})
+    except ValidacionNoDisponible as e:
+        return jsonify({"error": str(e)}), 503
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

@@ -182,18 +182,40 @@ app.influx_client = lambda: (_ for _ in ()).throw(RuntimeError("sin red"))
 app.analysis_db_client = app.influx_client
 
 
-def cruzada_rota(geo3, hours):
-    raise TypeError("'<=' not supported between instances of 'NoneType' and 'float'")
+def cruzada_no_disponible(geo3, hours):
+    raise app.ValidacionNoDisponible("consulta de posiciones fallida")
 
 
-app.cross_sensor_validation = cruzada_rota
+def cruzada_con_fallo(geo3, hours):
+    raise TypeError("fallo de programacion simulado")
+
+
+app.cross_sensor_validation = cruzada_no_disponible
 app.requests.get = lambda *a, **k: (_ for _ in ()).throw(requests.RequestException("sin red"))
 with app._metricas("zona"):
     r = app.zone_statistics("ezt", 48)
 check("E1 zone_statistics sigue devolviendo la zona", r is not None and
       "cross_sensor" not in r, str(r)[:120] if r else "None")
-check("E2 y la incidencia queda contada en la línea",
+check("E2 la validación no disponible queda contada en la línea",
       LINEAS and "validacion_no_disponible 1" in LINEAS[-1], str(LINEAS[-1:]))
+ERRORES = []
+
+
+class CapturaError(logging.Handler):
+    def emit(self, rec):
+        if rec.levelno >= logging.ERROR:
+            ERRORES.append((rec.getMessage(), bool(rec.exc_info)))
+
+
+app.log.addHandler(CapturaError())
+app.cross_sensor_validation = cruzada_con_fallo
+with app._metricas("zona con fallo"):
+    r = app.zone_statistics("ezt", 48)
+check("E3 un fallo de programación no se disfraza de falta de datos: "
+      "contador propio y error con traza",
+      r is not None and LINEAS and "validacion_error 1" in LINEAS[-1]
+      and "validacion_no_disponible" not in LINEAS[-1]
+      and any("ezt" in m and tb for m, tb in ERRORES), f"{LINEAS[-1:]} {ERRORES}")
 
 print()
 if FALLOS:
