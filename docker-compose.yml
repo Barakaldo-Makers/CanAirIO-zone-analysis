@@ -44,40 +44,28 @@ services:
         condition: service_healthy
     mem_limit: 256m
 
-  # ── Ingesta de sensores ───────────────────────────────────────────
-  telegraf:
-    image: telegraf:1.29
-    container_name: telegraf
-    restart: unless-stopped
-    volumes:
-      - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
-    depends_on:
-      influxdb:
-        condition: service_healthy
-    mem_limit: 128m
 
-  # ── LLM local ────────────────────────────────────────────────────
-  ollama:
-    image: ollama/ollama:latest
-    container_name: ollama
-    restart: "no"   # parado a proposito: LLM local inviable sin AVX
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-    mem_limit: 3500m
-    cpus: "3.0"
 
   # ── AI Bridge (análisis automático) ──────────────────────────────
   ai-bridge:
     build: ./ai-bridge
     container_name: ai-bridge
-    user: "1000:1000"    # escribe en el repo git como brkmk (evita conflictos de permisos)
+    # Escribe en SITE_DIR con tu UID:GID, no como root: si no, los ficheros
+    # del repo git quedan en propiedad de root y el push falla desde tu shell.
+    # Averigua los tuyos con:  id -u; id -g
+    user: "${AI_BRIDGE_UID:-1000}:${AI_BRIDGE_GID:-1000}"
     restart: unless-stopped
     ports:
       - "5000:5000"
     volumes:
-      - /home/brkmk/CanAirIO-analysis:/site
+      # Repo git (o carpeta) donde se escriben los JSON publicados.
+      # Define SITE_DIR en .env con la ruta absoluta de tu clon.
+      - ${SITE_DIR:-./site}:/site
+      # Caché de la EEA (lista de estaciones): fuera de /tmp para que no se
+      # borre en cada despliegue. Crea la carpeta ANTES, con tu usuario:
+      #   mkdir -p cache/eea
+      # Si no existe, Docker la crea como root, ai-bridge no puede escribir
+      # y vuelve a /tmp con un aviso en el log.
       - ./cache/eea:/cache/eea
     environment:
       # ── InfluxDB ──────────────────────────────────────────────────
@@ -88,9 +76,7 @@ services:
       - INFLUXDB_PASSWORD=${INFLUXDB_ADMIN_PASSWORD}
       - ANALYSIS_DB=analysis
 
-      # ── Ollama (LLM local) ────────────────────────────────────────
-      - OLLAMA_URL=http://ollama:11434
-      - OLLAMA_MODEL=${OLLAMA_MODEL}
+      # ── Motor de informes: reglas deterministas, sin LLM ──────────
       - ANALYSIS_MODE=rules
 
       # ── Ciclo de análisis ─────────────────────────────────────────
@@ -110,6 +96,12 @@ services:
       # ── Alertas: persistencia e histéresis ────────────────────────
       - ALERT_PERSIST_H=2
       - EEA_HOUR_OFFSET=-1
+      - EEA_CACHE_DIR=/cache/eea
+      - EEA_METADATA_RETRY=3600      # 1 h entre intentos si el AQViewer falla
+      - REF_POINT_MODE=sensores      # CAMS/meteo/viento en los sensores (celda = antes)
+      - REF_POINT_GRID_DEG=0.05
+      - GEOSCF_ENABLED=1             # NASA GEOS-CF: segundo modelo (solo lectura)
+      - GEOSCF_HOUR_OFFSET=0
       - ALERT_HYSTERESIS=0.10
 
       # ── Detección de congelados (db, tmp, hum) ────────────────────
@@ -129,7 +121,7 @@ services:
       # ── Referencia oficial: zonas donde se intenta ────────────────
       # Vacío = AUTOMÁTICO en todas las zonas; cada fuente decide si cubre
       # la posición real de los sensores. Rellenar solo para limitar el gasto
-      # de red a unas zonas concretas (ej. ZONE_HAS_OFFICIAL=ezt,u33).
+      # de red a unas zonas concretas (ej. ZONE_HAS_OFFICIAL=u33,d2g).
       - ZONE_HAS_OFFICIAL=
 
       # ── Red oficial local: Gobierno Vasco (Open Data Euskadi) ─────
@@ -146,8 +138,9 @@ services:
       - EUSKADI_TARGET_METRICS=pm25,pm10,no2,o3,nh3,co,so2
       - EUSKADI_HOUR_OFFSET=-1       # la etiqueta "H" cubre [H-1,H)
       - EUSKADI_INDEX_TTL=86400
-      # EUSKADI_STATIONS solo para forzar estaciones concretas a mano:
-      # - EUSKADI_STATIONS=BARAKALDO,UNIDAD_MOVIL_10,UNIDAD_MOVIL_2
+      # EUSKADI_STATIONS solo para forzar estaciones concretas a mano,
+      # con el nombre tal cual lo publica estaciones.csv:
+      # - EUSKADI_STATIONS=BARAKALDO,UNIDAD_MOVIL_10
 
       # ── Referencia oficial global: OpenAQ v3 ──────────────────────
       # Da estaciones oficiales reales a las zonas de fuera de Euskadi
@@ -168,7 +161,11 @@ services:
       - CROSS_MIN_N=12
 
       # ── Rosa de contaminación ─────────────────────────────────────
-      - ROSE_CALM_KMH=5
+      - ROSE_CALM_KMH=5              # la nota de texto (media por sector)
+      # rosas de la web (1.7.0): % de horas por sector, ICA / Beaufort
+      - ROSA_CALMA_MS=0.5
+      - ROSA_VENTANAS_H=168,720      # 7 y 30 días
+      - ROSA_TTL=10800               # se recalculan cada 3 h
 
       # ── Publicación GitHub Pages ──────────────────────────────────
       - PUBLISH_ENABLED=1
@@ -178,33 +175,19 @@ services:
       - GIT_AUTHOR=ai-bridge <bot@localhost>
       - GIT_CONFIG_GLOBAL=/site/.gitconfig
 
-      # ── Telegram (regenera el token con /revoke en @BotFather) ────
+      # ── Telegram (opcional; deja las variables vacías para no usarlo) ──
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
       - DAILY_SUMMARY_HOUR=8
+      # URL pública de tu web, para enlazarla en los avisos (opcional)
+      - WEB_URL=${WEB_URL:-}
 
-      - EEA_CACHE_DIR=/cache/eea
-      - EEA_METADATA_RETRY=3600
     depends_on:
       influxdb:
         condition: service_healthy
     mem_limit: 512m
 
-  canairio-ai:
-    image: python:3.11-slim
-    container_name: canairio-ai
-    restart: "no"   # parado a proposito: LLM local inviable sin AVX
-    depends_on:
-      - influxdb
-      - ollama
-    volumes:
-      - /opt/canairio-ai:/opt/canairio-ai
-    command: >
-      bash -c "pip install --quiet influxdb requests &&
-               python /opt/canairio-ai/air_quality_analyzer.py"
 
 volumes:
   influxdb_data:
   grafana_data:
-  ollama_data:
-  openwebui_data:
