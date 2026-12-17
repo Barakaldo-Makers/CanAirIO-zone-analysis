@@ -42,6 +42,7 @@ import os
 import json
 import math
 import time
+import datetime as _dt
 import logging
 import requests
 import numpy as np
@@ -2129,13 +2130,21 @@ def fetch_wind_series(geo3, hours, lat=None, lon=None):
     hit = _wind_cache.get(key)
     if hit and now_t - hit[0] < WEATHER_CACHE_TTL:
         return hit[1]
-    past_days = min(7, max(2, int(hours / 24) + 1))
     params = {
         "latitude": round(lat, 4), "longitude": round(lon, 4),
         "hourly": "wind_speed_10m,wind_direction_10m,precipitation,surface_pressure",
-        "past_days": past_days, "forecast_days": 1,
         "wind_speed_unit": "kmh", "timezone": "UTC"
     }
+    if hours <= 7 * 24:
+        params.update({"past_days": min(7, max(2, int(hours / 24) + 1)),
+                       "forecast_days": 1})
+    else:
+        # Mas de una semana (las rosas de 30 dias): por fechas. La API es la
+        # misma que la de prevision y admite start_date/end_date; hoy incluido
+        hoy = _dt.datetime.now(_dt.timezone.utc).date()
+        desde = hoy - _dt.timedelta(days=int(hours / 24) + 1)
+        params.update({"start_date": desde.isoformat(),
+                       "end_date": hoy.isoformat()})
     # P1.1: Historical Forecast API (datos casi idénticos a observaciones reales)
     r = requests.get(OPEN_METEO_HIST_URL, params=params, timeout=30)
     r.raise_for_status()
@@ -2222,6 +2231,176 @@ def pollution_rose(geo3, hours, series_clean, metrics=("pm25", "pm10"),
                         f"del conjunto): posible fuente en esa dirección.")
     return {"sectors": rose, "calm_threshold_kmh": ROSE_CALM_KMH,
             "note": note}
+
+
+# ── Rosas de frecuencia para la web ─────────────────────────────────────────
+# pollution_rose() da la concentracion MEDIA por sector (8 + calma) y alimenta
+# la nota de texto. La web dibuja ademas las rosas clasicas de las plataformas
+# de redes de calidad del aire (las de openair: pollutionRose y windRose):
+#   - rosa de contaminacion: cada petalo es el % de horas con viento de ese
+#     sector, pintado por tramos del ICA segun el PM medido en esas horas;
+#   - rosa de vientos: lo mismo, con tramos de velocidad (escala Beaufort).
+# 16 sectores de 22,5 grados; la calma (por debajo de ROSA_CALMA_MS) va en el
+# centro. Todo en % del total de horas, calma incluida: los petalos y la calma
+# suman 100.
+ROSA16 = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+          "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
+ROSA_CALMA_MS = float(os.getenv("ROSA_CALMA_MS", "0.5"))
+ROSA_VENTANAS_H = tuple(int(x) for x in
+                        os.getenv("ROSA_VENTANAS_H", "168,720").split(",")
+                        if x.strip())
+ROSA_TTL = int(os.getenv("ROSA_TTL", "10800"))     # se recalculan cada 3 h
+# Indice Nacional de Calidad del Aire (Orden TEC/351/2019, metodologia de la
+# Resolucion de 2 de septiembre de 2020): limite superior de cada categoria,
+# en µg/m3. El ICA oficial usa la media movil de 24 h de PM; aqui se clasifica
+# cada HORA, que es lo que se puede asociar a un viento. Por encima del ultimo
+# limite el ICA considera el dato erroneo: se cuenta aparte y no se pinta.
+ICA_CATEGORIAS = ["buena", "razonablemente_buena", "regular",
+                  "desfavorable", "muy_desfavorable",
+                  "extremadamente_desfavorable"]
+ICA_LIMITES = {"pm25": [10, 20, 25, 50, 75, 800],
+               "pm10": [20, 40, 50, 100, 150, 1200]}
+# Escala Beaufort en m/s (OMM), con los nombres que usa AEMET
+BEAUFORT = [(0.5, 1.6, "ventolina"), (1.6, 3.4, "flojito"),
+            (3.4, 5.5, "flojo"), (5.5, 8.0, "bonancible"),
+            (8.0, 10.8, "fresquito"), (10.8, None, "fresco_o_mas")]
+_rosas_cache = {}
+
+
+def _sector16(deg):
+    """Sector de 22,5 grados centrado en su rumbo: N = 348,75..11,25."""
+    return int(((float(deg) % 360.0) + 11.25) // 22.5) % 16
+
+
+def _tramo(v, limites):
+    """Indice del tramo (limites superiores, inclusive); None si se pasa."""
+    for i, lim in enumerate(limites):
+        if v <= lim:
+            return i
+    return None
+
+
+def rosas_frecuencia(series_clean, wind, desde=None, metricas=("pm25", "pm10")):
+    """
+    Rosa de vientos y rosas de contaminacion de UNA ventana, en % de horas.
+    wind = {epoch_hora: (vel_kmh, dir_grados, ...)}; series_clean = {m: (t, v)};
+    'desde' recorta la ventana (la corta se saca de la larga). Por rosa:
+    horas, calma_pct, pct[16 sectores][tramos]; las de PM, ademas, el reparto
+    de la calma por tramo y las horas fuera de la escala del ICA.
+    """
+    calma_kmh = ROSA_CALMA_MS * 3.6
+    horas = {h: w for h, w in wind.items()
+             if (desde is None or h >= desde)
+             and w[0] is not None and w[1] is not None}
+    r2 = lambda x, n: round(100.0 * x / n, 2)
+    out = {}
+    if horas:
+        mat = [[0] * len(BEAUFORT) for _ in range(16)]
+        calma = 0
+        for w in horas.values():
+            if w[0] < calma_kmh:
+                calma += 1
+                continue
+            ms = w[0] / 3.6
+            c = next(i for i, (_lo, hi, _n) in enumerate(BEAUFORT)
+                     if hi is None or ms < hi)
+            mat[_sector16(w[1])][c] += 1
+        n = len(horas)
+        out["viento"] = {"horas": n, "calma_pct": r2(calma, n),
+                         "pct": [[r2(x, n) for x in fila] for fila in mat]}
+    for m in metricas:
+        if m not in series_clean or m not in ICA_LIMITES:
+            continue
+        lim = ICA_LIMITES[m]
+        por_hora = {}
+        t, v = series_clean[m]
+        for ti, vi in zip(t, v):
+            h = int(ti // 3600) * 3600
+            if h in horas:
+                por_hora.setdefault(h, []).append(float(vi))
+        mat = [[0] * len(lim) for _ in range(16)]
+        calma = [0] * len(lim)
+        fuera = n = 0
+        for h, vals in por_hora.items():
+            c = _tramo(sum(vals) / len(vals), lim)
+            if c is None:
+                fuera += 1
+                continue
+            n += 1
+            w = horas[h]
+            if w[0] < calma_kmh:
+                calma[c] += 1
+            else:
+                mat[_sector16(w[1])][c] += 1
+        if n:
+            out[m] = {"horas": n, "calma_pct": r2(sum(calma), n),
+                      "calma_pct_por_tramo": [r2(x, n) for x in calma],
+                      "pct": [[r2(x, n) for x in fila] for fila in mat],
+                      "horas_fuera_de_escala": fuera}
+    return out
+
+
+def rosas_publicables(geo3, fresco=False):
+    """
+    Rosas de la zona para la web, en cada ventana de ROSA_VENTANAS_H (7 y 30
+    dias), con el viento en _punto_ref (los sensores). SOLO LECTURA: limpia
+    las series como el analisis pero sin grabar en el historico ESOD. Una
+    consulta y una peticion de viento por zona cada ROSA_TTL: la ventana corta
+    sale de la larga. Si la peticion larga de viento falla, publica al menos
+    la semana.
+    """
+    ahora = time.time()
+    hit = _rosas_cache.get(geo3)
+    if hit and not fresco and ahora - hit[0] < ROSA_TTL:
+        return hit[1]
+    if not ROSA_VENTANAS_H:
+        return None
+    hmax = max(ROSA_VENTANAS_H)
+    plat, plon = _punto_ref(geo3)
+    wind, h_viento = None, hmax
+    try:
+        wind = fetch_wind_series(geo3, hmax, lat=plat, lon=plon)
+    except Exception as e:
+        log.warning("rosas: viento de %d h no disponible en %s: %s",
+                    hmax, geo3, e)
+    if not wind and hmax > 168:
+        try:
+            wind = fetch_wind_series(geo3, 168, lat=plat, lon=plon)
+            h_viento = 168
+        except Exception as e:
+            log.warning("rosas: tampoco la semana en %s: %s", geo3, e)
+    # la API devuelve tambien la prevision de hoy: solo horas ya pasadas
+    hora = int(ahora // 3600) * 3600
+    wind = {h: w for h, w in (wind or {}).items() if h <= hora}
+    if not wind:
+        _rosas_cache[geo3] = (ahora, None)
+        return None
+    try:
+        series = _series_limpias_lectura(geo3, min(hmax, h_viento))
+    except Exception as e:
+        log.warning("rosas: series no disponibles en %s: %s", geo3, e)
+        series = {}
+    ventanas = {}
+    for hv in sorted(ROSA_VENTANAS_H):
+        if hv > h_viento:
+            continue
+        # exactamente hv horas, la actual incluida
+        r = rosas_frecuencia(series, wind, desde=hora - (hv - 1) * 3600)
+        if r:
+            clave = f"{hv // 24}d" if hv % 24 == 0 else f"{hv}h"
+            ventanas[clave] = r
+    res = None
+    if ventanas:
+        res = {"punto": {"lat": round(plat, 4), "lon": round(plon, 4)},
+               "sectores": ROSA16, "calma_ms": ROSA_CALMA_MS,
+               "ica": {"categorias": ICA_CATEGORIAS, "limites": ICA_LIMITES},
+               "beaufort": [{"desde": lo, "hasta": hi, "nombre": nm}
+                            for lo, hi, nm in BEAUFORT],
+               "ventanas": ventanas,
+               "hasta": _dt.datetime.fromtimestamp(
+                   hora, _dt.timezone.utc).strftime("%Y-%m-%dT%H:00Z")}
+    _rosas_cache[geo3] = (ahora, res)
+    return res
 
 
 # ── Conversión de gases ppm -> µg/m³ (o mg/m³) ──────────────────────────────
@@ -3680,6 +3859,13 @@ def publish_site():
                         z["env_correlations"] = zst["env_correlations"]
             except Exception as e:
                 log.warning("notas de zona no disponibles para %s: %s", g, e)
+            # rosas de contaminacion y de vientos (7 y 30 dias) para la web
+            try:
+                ro = rosas_publicables(g)
+                if ro:
+                    z["rosas"] = ro
+            except Exception as e:
+                log.warning("rosas no disponibles para %s: %s", g, e)
         publisher.export_json(zones, points,
                               meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
         # listado completo de sensores CanAirIO activos
@@ -3867,6 +4053,19 @@ def pollution_rose_endpoint(geo3):
     if not rose:
         return jsonify({"error": "rosa no disponible (sin viento o sin PM)"}), 404
     return jsonify({"geo3": geo3, "hours": hours, **rose})
+
+@app.route("/rosas/<geo3>")
+def rosas_endpoint(geo3):
+    """
+    Las rosas que publica la web para la zona: de contaminacion (PM2.5 y PM10
+    por tramos del ICA) y de vientos (Beaufort), en % de horas, 16 sectores,
+    para cada ventana de ROSA_VENTANAS_H. ?fresco=1 ignora la cache.
+    """
+    ro = rosas_publicables(geo3, fresco=request.args.get("fresco") == "1")
+    if not ro:
+        return jsonify({"error": f"rosas no disponibles para {geo3}"}), 404
+    return jsonify({"geo3": geo3, **ro})
+
 
 @app.route("/analysis-sensor/<geo3>/<path:mac>")
 def analysis_sensor(geo3, mac):
