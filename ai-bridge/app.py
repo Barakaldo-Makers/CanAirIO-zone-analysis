@@ -3740,11 +3740,54 @@ def _sensor_names():
     return names
 
 
-def collect_sensors():
+def _ultimas_lecturas(c=None):
+    """
+    {mac: instante} de la última lectura de cada sensor en las últimas
+    SENSORS_ACTIVE_HOURS h, tal como lo da InfluxDB (RFC 3339, UTC, con «Z»).
+
+    Criterio, el de la tabla de sensores (sensors.json) desde siempre: la
+    última lectura de PM2.5 y, si el sensor no tiene PM2.5 en la ventana, la
+    de ruido (db). NO es el máximo de cualquier campo: un sensor con PM2.5 y
+    ruido da la hora de su último PM2.5 aunque el ruido sea más reciente.
+    Cambiar eso sería otra decisión.
+
+    Dos consultas agrupadas por "mac", no una por sensor. Usa el cliente 'c'
+    si se le pasa (y no lo cierra). Si falla, devuelve lo que tenga (o {}) y
+    avisa: nadie se queda sin publicar por esto.
+    """
+    propio = c is None
+    out = {}
+    try:
+        if propio:
+            c = influx_client()
+        for campo in ("pm25", "db"):
+            q = (f'SELECT last("{campo}") FROM "{MEASUREMENT}" '
+                 f'WHERE time > now() - {SENSORS_ACTIVE_HOURS}h '
+                 f'GROUP BY "mac"')
+            for (mn, tg), pts in c.query(q, epoch=None).items():
+                p0 = next(iter(pts), {})
+                if tg and tg.get("mac") and p0.get("time") \
+                        and tg["mac"] not in out:
+                    out[tg["mac"]] = p0["time"]
+    except Exception as e:
+        _metr_suma("incidencias", "ultimas_lecturas_fallidas")
+        log.warning("no pude obtener last_time por sensor: %s", e)
+    finally:
+        if propio and c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+    return out
+
+
+def collect_sensors(last_times=None):
     """
     Lista todas las estaciones CanAirIO con datos en las últimas
     SENSORS_ACTIVE_HOURS horas: última lectura de PM2.5, PM10, NO2 y posición
     (decodificada del geohash). Agrupa por estación única (mac+geo3+name).
+    'last_times': el mapa de _ultimas_lecturas() si ya se ha leído en este
+    ciclo (publish_site), para no repetir la consulta.
     """
     c = influx_client()
     rows = []
@@ -3766,29 +3809,10 @@ def collect_sensors():
              f'WHERE time > now() - {SENSORS_ACTIVE_HOURS}h '
              f'GROUP BY "mac", "geo3"')
         res = c.query(q)
-        # Timestamp real de la última lectura por sensor. Lo pedimos aparte
-        # porque combinar varios last() en una query mezcla timestamps; aquí
-        # usamos el time del último pm25 (o pm10) de cada mac.
-        last_times = {}
-        try:
-            qt = (f'SELECT last("pm25") FROM "{MEASUREMENT}" '
-                  f'WHERE time > now() - {SENSORS_ACTIVE_HOURS}h '
-                  f'GROUP BY "mac"')
-            for (mn, tg), pts in c.query(qt, epoch=None).items():
-                p0 = next(iter(pts), {})
-                if tg and tg.get("mac") and p0.get("time"):
-                    last_times[tg["mac"]] = p0["time"]
-            # algunos sensores no envían pm25; completa con db
-            qt2 = (f'SELECT last("db") FROM "{MEASUREMENT}" '
-                   f'WHERE time > now() - {SENSORS_ACTIVE_HOURS}h '
-                   f'GROUP BY "mac"')
-            for (mn, tg), pts in c.query(qt2, epoch=None).items():
-                p0 = next(iter(pts), {})
-                if tg and tg.get("mac") and p0.get("time") \
-                        and tg["mac"] not in last_times:
-                    last_times[tg["mac"]] = p0["time"]
-        except Exception as e:
-            log.warning("no pude obtener last_time por sensor: %s", e)
+        # Timestamp real de la última lectura por sensor. Se pide aparte
+        # porque combinar varios last() en una query mezcla timestamps.
+        if last_times is None:
+            last_times = _ultimas_lecturas(c)
         # volumen molar estándar (25°C, 1 atm) para conversión ppm->µg/m³ ligera
         VM_STD = 24.45
         def gas_ug(val, molar_mass):
@@ -3863,23 +3887,6 @@ def collect_sensors():
     # orden por zona y nombre para una tabla estable
     rows.sort(key=lambda r: (r.get("geo3") or "", r.get("name") or ""))
     return rows
-
-
-def _sensor_last_time(mac):
-    """Última lectura de un sensor en ISO UTC, o None."""
-    try:
-        c = influx_client()
-        q = (f'SELECT last("pm25") AS v FROM "{MEASUREMENT}" '
-             f'WHERE "mac" = \'{mac}\' AND time > now() - {SENSORS_ACTIVE_HOURS * 24}h')
-        res = c.query(q, epoch="s")
-        for (_m, _t), pts in res.items():
-            p0 = next(iter(pts), {})
-            if p0.get("time"):
-                return datetime.fromtimestamp(int(p0["time"]), tz=timezone.utc).isoformat()
-        c.close()
-    except Exception:
-        pass
-    return None
 
 
 def _read_metrics_conf(p):
@@ -4042,6 +4049,11 @@ def publish_site():
         c.close()
         # análisis individual por sensor dentro de cada zona
         nombres = _sensor_names()
+        # última lectura de cada sensor: UNA lectura para todo (fichas de
+        # state.json y tabla de sensors.json), por MAC. Un sensor que no esté
+        # en el mapa sale con last_time null: ni se inventa ni se usa la hora
+        # de publicación.
+        ultimas = _ultimas_lecturas()
         for z in zones:
             g = z.get("geo3")
             sens_list = []
@@ -4078,7 +4090,7 @@ def publish_site():
                     # (ej. NH3 leyendo 1520 µg/m³, fuera del rango 0-400)
                     "discarded_metrics": r.get("discarded_metrics"),
                     "points": s["points"],
-                    "last_time": _sensor_last_time(s["mac"]),
+                    "last_time": ultimas.get(s["mac"]),
                 })
             z["sensors"] = sens_list
             # notas de zona: consenso entre sensores, rosa, CAQI, episodios y corr. ambiental
@@ -4117,7 +4129,7 @@ def publish_site():
                                   meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
         # listado completo de sensores CanAirIO activos
         try:
-            sensors = collect_sensors()
+            sensors = collect_sensors(last_times=ultimas)
             with _fase("json"):
                 publisher.export_sensors(
                     sensors,
