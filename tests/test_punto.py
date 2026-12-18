@@ -107,6 +107,10 @@ for nombre in ("_esod_hist_save", "_save_pm_factor_history", "_ref_hist_save"):
     setattr(app, nombre, lambda *a, _n=nombre, **k: ESCRITURAS.append(
         (_n, k.get("basis"))))
 app._esod_hist_load = lambda geo3, mac: {}
+# lo que se comprueba aquí es lo que escribe el CICLO (desde la 1.9.0, fuera
+# de él zone_statistics calcula pero no escribe)
+_CICLO = app._contexto_ciclo()     # con referencia: si no, el GC lo cierra
+_CICLO.__enter__()
 app.cross_sensor_validation = lambda geo3, hours: None     # sin InfluxDB
 app.zone_sensor_center = lambda geo3, hours=168, mac=None: (SLAT, SLON, 7)
 t = np.array(HORAS, dtype=float)

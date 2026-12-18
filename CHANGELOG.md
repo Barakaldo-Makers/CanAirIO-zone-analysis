@@ -3,6 +3,97 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.9.0] — 2026-12-18
+
+Segunda tanda de `REVISION_FINAL_CANAIRIO.md`: separar el cálculo de la
+escritura y no repetir trabajo. Ningún cálculo cambia. Cambian tres cosas:
+quién escribe en la historia, qué se escribe y cuántas veces se calcula lo
+mismo en un ciclo.
+
+### Cambiado
+- **Solo el ciclo escribe historia.** `zone_statistics()` escribía en
+  InfluxDB (`esod_history`, dos puntos de `pm_factor_history`,
+  `ref_history`) y actualizaba el estado de las alertas cada vez que se
+  llamaba. Eso incluía los nueve endpoints de consulta (`/stats`,
+  `/analysis`, `/analysis/all`, `/analysis-sensor`, `/analysis-sensors`,
+  `/compare`, `/compare-official`, `/pollution-rose`, `/narrativa`). Así,
+  una consulta con otra ventana (`/analysis/u33?hours=720`) metía en la
+  historia puntos calculados con esa ventana. Y cualquier consulta entre dos
+  ciclos contaba como una observación más para la persistencia de las
+  alertas.
+  - Ahora esas escrituras pasan por `_persistir()`, que solo escribe dentro
+    de `_contexto_ciclo()`: el ciclo programado y `/run-cycle`.
+  - Fuera del ciclo se calcula y se responde igual, sin escribir.
+  - `/publish` a mano no es un ciclo: publica la web, pero no escribe
+    historia.
+- **`ref_history`: la referencia de cada sensor va en su propia serie.**
+  Desde la 1.6.0, el análisis de cada sensor busca cabinas alrededor de ese
+  sensor. Su referencia se guardaba con los mismos tags que la de la zona,
+  e InfluxDB sobrescribía la serie de la zona. El `ref_pm25` de una hora en
+  `history.json` era el del último sensor analizado. Ahora la serie de cada
+  sensor lleva el tag `mac`. Los lectores de zona (`ref_history_state`, y
+  `_load_ref_history` para `history.json`) filtran `"mac" = ''`.
+- **`esod_history` y `ref_history`: solo se escribe lo que cambia.** Cada
+  ciclo reescribía las 48 h de la ventana con los mismos valores, en el
+  mismo instante; InfluxDB los sobrescribía sin cambiar nada.
+  - Ahora se recuerda lo escrito (measurement + tags + hora → campos) y se
+    omiten los puntos idénticos. Solo se escriben las horas nuevas y las que
+    cambian por datos que llegaron tarde.
+  - Un punto se recuerda solo cuando la escritura sale bien, así que una
+    escritura fallida se reintenta en el ciclo siguiente.
+  - La memoria guarda solo las horas que el ciclo puede volver a escribir:
+    la ventana más larga más un día (3 días por defecto, unas 16.000
+    entradas y ~10 MB con la red actual). Tope: 50.000 entradas (~32 MB).
+  - Esa memoria se pierde al reiniciar: el primer ciclo tras un arranque lo
+    escribe todo una vez, como antes.
+- **La publicación reutiliza la estadística de zona del análisis.**
+  `publish_site()` recalculaba `zone_statistics()` de cada zona, aunque el
+  análisis del mismo ciclo acababa de calcularla con la misma ventana
+  (`DEFAULT_HOURS` y `PUBLISH_HOURS` valen 48). Eso repetía la validación
+  cruzada, CAMS, la cabina, la rosa, el CAQI... y escribía otra vez los
+  factores de PM.
+  - Dentro del ciclo, la publicación toma una copia de lo ya calculado. La
+    clave es zona, sensor y ventana.
+  - Si no hay copia, se calcula como antes. Es el caso de `/publish` a mano,
+    de una zona cuyo tier no tocaba en este ciclo y de una ventana distinta.
+  - Con las mismas entradas, `/publish` (que recalcula) da los mismos campos
+    de zona que el ciclo (que reutiliza).
+
+### Diferencias funcionales
+- **Las consultas ya no rellenan la historia.** `/analysis/<geo3>?hours=720`
+  y similares ya no escriben `ref_history`, `esod_history` ni
+  `pm_factor_history`. Si se usaba así para rellenar huecos, eso deja de
+  funcionar.
+- **Las alertas solo avanzan con el ciclo.** Las alertas que devuelve un
+  endpoint se calculan contra el estado del último ciclo, pero ya no lo
+  modifican.
+- **`ref_history` de zona.** El primer ciclo tras el despliegue reescribe
+  las últimas 48 h con la referencia de la zona. Las horas anteriores que
+  quedaron mezcladas con referencias de sensor (en `ezt`, por ejemplo)
+  siguen así hasta que salgan de los 30 días de `history.json`. No se tocan
+  datos históricos.
+- **`pm_factor_history` de zona.** Ahora entran 2 puntos por ciclo en vez
+  de 4. Los que desaparecen eran los mismos factores, calculados sobre la
+  misma ventana un minuto después. La mediana diaria se calcula sobre la
+  mitad de puntos, con los mismos valores.
+- **Validaciones cruzadas.** Desaparecen las de la publicación para las
+  zonas ya analizadas en el ciclo: de ~9 por ciclo a ~5.
+- **Coherencia entre análisis y web.** En un ciclo, la web muestra la misma
+  validación cruzada, nota de la rosa, CAQI, episodios y correlaciones
+  ambientales que el análisis. Antes se recalculaban un momento después y
+  podían diferir si entraba una lectura nueva entre medias.
+
+### Añadido
+- Línea `[métricas]`:
+  - las escrituras se desglosan como
+    `(N puntos, X sin cambios; Y fuera del ciclo)`;
+  - nuevo campo `| estadísticas de zona reutilizadas al publicar N`.
+- Pruebas: `test_escrituras.py` (32).
+  - A: `ref_history` por sensor.
+  - B: solo el ciclo escribe.
+  - C: solo lo que cambia, memoria acotada y dos ciclos a la vez.
+  - D: reutilización en la publicación.
+
 ## [1.8.2] — 2026-12-17
 
 Fuentes de referencia oficial, tras revisar u33, d29 y ezt con los datos
@@ -711,3 +802,4 @@ Makers, con las correcciones de validación documentadas en
 - **Episodios** de humedad y temperatura, que no son episodios de contaminación.
 - La tabla web marcaba los valores fuera de rango con el rojo de «crítico», que
   se lee como contaminación alta cuando significa sensor averiado.
+  

@@ -81,7 +81,9 @@ de este repositorio. El resto pertenece al despliegue completo original.
 | `canairio` | `fixed_stations_01` | Datos crudos replicados de CanAirIO (~26M+ puntos) |
 | `canairio` | `_sync_state` | Checkpoint de progreso del sincronizador |
 | `analysis` | `zone_analysis` | Histórico de cada análisis (estado, AQI, meteo, confianza) |
-| `analysis` | `pm_factor_history` | Deriva semanal del factor de corrección PM |
+| `analysis` | `pm_factor_history` | Deriva semanal del factor de corrección PM. Tags `geo3`, `basis` (CAMS o proveedor oficial), `mac` (`zona` o la del sensor) |
+| `analysis` | `ref_history` | Referencia oficial horaria. Tags `geo3`, `provider`; `mac` solo en la serie de un sensor (1.9.0). La de la zona va sin `mac` |
+| `analysis` | `esod_history` | Valor horario por zona/sensor, métrica y hora del día. Lo lee el detector ESOD |
 | `air_quality` | (telegraf) | Sensores locales — **no tocar** |
 
 **Tags** de `fixed_stations_01`: `geo3` (prefijo geohash de 3 chars), `mac`, `rev`.
@@ -144,6 +146,28 @@ Todo ocurre en `app.py`. Orden de ejecución dentro de `zone_statistics()` y
 | 18 | `store_analysis()` | Guarda el resultado en la BD `analysis` |
 | 19 | `maybe_alert_critical()` | Aviso a Telegram si entra/sale de crítico |
 | 20 | `publish_site()` | Genera los 3 JSON y llama a `publisher.git_publish()` |
+
+### Quién escribe (1.9.0)
+
+Calcular y escribir están separados. `zone_statistics()` calcula siempre
+igual, pero sus escrituras pasan por `_persistir()`:
+
+| Escritura | Dentro del ciclo | Fuera del ciclo |
+|---|---|---|
+| `esod_history`, `ref_history`, `pm_factor_history` (×2) | se escriben | se omiten |
+| estado de alertas (`_last_alerts`) | se actualiza | se lee, no se toca |
+
+- **Qué cuenta como ciclo.** Lo marca `_contexto_ciclo()`: el ciclo
+  programado y `/run-cycle`.
+- **Qué no cuenta.** Los endpoints de consulta y `/publish` a mano calculan
+  igual, pero no escriben.
+- **Solo lo que cambia.** `_sin_repetidos()` / `_recuerda_escritos()`
+  comparan cada punto de `esod_history` y `ref_history` con lo ya escrito.
+  La memoria guarda la ventana más larga más un día (3 días por defecto),
+  con un tope de 50.000 entradas, y se pierde al reiniciar.
+- **Reutilización.** Dentro del ciclo, `analyze_zone_full()` guarda una
+  copia de la estadística de cada zona (clave zona/sensor/ventana).
+  `publish_site()` la reutiliza si coincide la ventana.
 
 ### Estratificación por tiers (análisis global)
 
@@ -230,6 +254,12 @@ ciclos omitidos desde el arranque 0
 - Incidencias: `sin_posicion`, `geohash_invalido`, `validacion_no_disponible`,
   `validacion_error`, `ultimas_lecturas_fallidas`.
 - Para el antes/después: `docker logs --since 6h ai-bridge 2>&1 | grep "\[métricas\]"`.
+- Desde la 1.9.0, las escrituras se desglosan como
+  `85 escrituras (410 puntos, 9200 sin cambios; 12 fuera del ciclo)`.
+  - `sin cambios`: puntos idénticos a los ya escritos, que no se envían.
+  - `fuera del ciclo`: escrituras omitidas porque no había ciclo, por
+    ejemplo en `/publish`.
+- La línea acaba con `estadísticas de zona reutilizadas al publicar N`.
 
 ---
 
@@ -242,7 +272,8 @@ ciclos omitidos desde el arranque 0
   meteo y correlaciones ambientales.
 - **`history.json`** — serie histórica para las gráficas: un punto por zona y
   hora (`geo3`, `t`, `aqi`, `pm25`, `noise_db`, `status`). Si hay referencia
-  oficial de PM2.5 en esa zona y hora (medida `ref_history`), además
+  oficial de PM2.5 en esa zona y hora (medida `ref_history`, la serie de la
+  zona: sin tag `mac`), además
   `ref_pm25` (µg/m³, media horaria), `ref_source` (proveedor) y `ref_n`
   (cuántos proveedores tenían dato; si hay más de uno manda el orden de la
   cadena: red vasca → OpenAQ → EEA). El cruce es por zona y hora UTC

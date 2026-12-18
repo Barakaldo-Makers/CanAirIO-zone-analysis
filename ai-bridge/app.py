@@ -40,6 +40,7 @@ Endpoints:
 """
 import os
 import json
+import copy
 import math
 import re
 import time
@@ -343,7 +344,12 @@ def _metricas_linea(d, total):
              f" | influx {f['influx']:.1f} s, {sum(c.values())} consultas"
              f" ({cats or 'ninguna'}), {d['clientes']['creados']} clientes,"
              f" {d['escrituras']['llamadas']} escrituras"
-             f" ({d['escrituras']['puntos']} puntos)"
+             f" ({d['escrituras']['puntos']} puntos"
+             + (f", {d['escrituras']['puntos_sin_cambios']} sin cambios"
+                if d['escrituras']['puntos_sin_cambios'] else "")
+             + (f"; {d['escrituras']['omitidas_fuera_del_ciclo']} fuera del ciclo"
+                if d['escrituras']['omitidas_fuera_del_ciclo'] else "")
+             + ")"
              f" | externos {f['externos']:.1f} s, {d['externos']['peticiones']} peticiones"
              f" | git {f['git']:.1f} s | json {f['json']:.1f} s"
              f" | resto {max(0.0, total - medido):.1f} s")
@@ -353,6 +359,9 @@ def _metricas_linea(d, total):
     for k in ("zonas", "publicacion"):
         if d["n"][k]:
             linea += f" | {k} {f[k]:.1f} s"
+    if d["n"]["stats_reutilizadas"]:
+        linea += (f" | estadísticas de zona reutilizadas al publicar "
+                  f"{d['n']['stats_reutilizadas']}")
     if d["incidencias"]:
         linea += " | incidencias: " + ", ".join(
             f"{k} {v}" for k, v in sorted(d["incidencias"].items()))
@@ -400,6 +409,75 @@ class _ClienteContado(InfluxDBClient):
             pass
         with _fase("influx"):
             return super().write_points(points, *a, **k)
+
+
+# ── Quién escribe (1.9.0) ───────────────────────────────────────────────────
+# zone_statistics() calcula y además escribía historia científica (histórico
+# ESOD, factores de PM, referencia oficial) y el estado de las alertas, la
+# llamara quien la llamara: el ciclo, la publicación y nueve endpoints de
+# consulta (/stats, /analysis, /compare, /narrativa...). Una consulta a mano
+# cambiaba la histéresis de las alertas y añadía puntos al historial de
+# factores. Ahora esas escrituras pasan por _persistir(): dentro del ciclo de
+# análisis (el programado o /run-cycle, publicación incluida) se hacen; fuera
+# se calcula igual, pero no se escribe nada.
+_ciclo_ctx = threading.local()
+
+
+@contextlib.contextmanager
+def _contexto_ciclo():
+    """El ciclo de análisis: único sitio donde el análisis escribe historia.
+    También guarda las estadísticas de zona del ciclo para reutilizarlas al
+    publicar (ver _stats_del_ciclo). Anidado no abre otro."""
+    if getattr(_ciclo_ctx, "activo", False):
+        yield
+        return
+    _ciclo_ctx.activo = True
+    _ciclo_ctx.stats = {}
+    try:
+        yield
+    finally:
+        _ciclo_ctx.activo = False
+        _ciclo_ctx.stats = {}
+
+
+def _en_ciclo():
+    return getattr(_ciclo_ctx, "activo", False)
+
+
+def _guarda_stats_ciclo(geo3, mac, hours, zs):
+    """Dentro del ciclo, guarda una COPIA de la estadística de zona/sensor para
+    que la publicación no la recalcule (ver _stats_del_ciclo)."""
+    if _en_ciclo() and zs is not None:
+        _ciclo_ctx.stats[(geo3, mac, int(hours))] = copy.deepcopy(zs)
+
+
+def _stats_del_ciclo(geo3, mac, hours):
+    """
+    La estadística que el análisis de ESTE ciclo ya calculó para la misma zona
+    (o sensor) y la misma ventana, en copia: quien la reciba puede modificarla
+    sin tocar la guardada. None si no la hay (publicación manual, zona que no
+    tocaba en este ciclo por su tier, ventana distinta): entonces se calcula.
+
+    Antes la publicación recalculaba zone_statistics() de cada zona aunque el
+    análisis lo acabara de hacer con la misma ventana (DEFAULT_HOURS y
+    PUBLISH_HOURS valen 48): validación cruzada, CAMS, cabina, rosa... dos
+    veces por ciclo, y dos puntos de factor de PM en vez de uno.
+    """
+    if not _en_ciclo():
+        return None
+    zs = _ciclo_ctx.stats.get((geo3, mac, int(hours)))
+    if zs is None:
+        return None
+    _metr_suma("n", "stats_reutilizadas")
+    return copy.deepcopy(zs)
+
+
+def _persistir(fn, *a, **k):
+    """Hace la escritura 'fn' solo dentro del ciclo; fuera la omite y la cuenta."""
+    if _en_ciclo():
+        return fn(*a, **k)
+    _metr_suma("escrituras", "omitidas_fuera_del_ciclo")
+    return None
 
 
 # Peticiones HTTP a terceros: se mide envolviendo requests.Session.request,
@@ -635,6 +713,57 @@ def _esod_db():
     c.switch_database(ANALYSIS_DB)
     return c
 
+# ── Escribir solo lo que cambia (1.9.0) ─────────────────────────────────────
+# esod_history y ref_history llevan la hora como timestamp: reescribir una
+# hora es idempotente. Pero cada ciclo reescribía las 48 h enteras de cada
+# zona, cada sensor y cada métrica: unos 10.400 puntos cada 30 min (medido el
+# 17/18-dic) en un disco mecánico, casi todos iguales a los ya guardados. Se
+# recuerda en memoria lo escrito y solo se manda lo nuevo o lo que cambió: la
+# hora en curso, las que llegan tarde y las que la fuente corrige. Al
+# arrancar no hay memoria y el primer ciclo lo escribe todo, como antes.
+#
+# Solo hace falta recordar las horas que el ciclo puede volver a escribir: la
+# ventana más larga más un día de margen (3 días con los valores por defecto,
+# unas 16.000 entradas y ~10 MB con la red de dic-2026). Al pasar el tope se
+# olvida lo anterior a eso; el tope está para que una red que crezca no se
+# coma la memoria del contenedor (512 MB): 50.000 entradas son ~32 MB.
+_YA_ESCRITO = {}                 # (measurement, tags, time_ns) -> fields
+_YA_ESCRITO_TOPE = 50000         # entradas; al pasarlo se olvida lo viejo
+_YA_ESCRITO_DIAS = max(DEFAULT_HOURS, PUBLISH_HOURS, ESOD_HIST_WRITE_H) / 24.0 + 1
+# El ciclo programado y /run-cycle pueden coincidir: sin el cerrojo, la poda
+# de un hilo mientras el otro anota da «dictionary changed size during
+# iteration» (reproducido con 4 hilos en las pruebas).
+_YA_ESCRITO_LOCK = threading.Lock()
+
+
+def _sin_repetidos(puntos):
+    """Los puntos que no se han escrito ya con los mismos campos, y las marcas
+    para recordarlos cuando la escritura salga bien."""
+    nuevos, marcas = [], []
+    with _YA_ESCRITO_LOCK:
+        for p in puntos:
+            k = (p["measurement"], tuple(sorted(p["tags"].items())), p["time"])
+            if _YA_ESCRITO.get(k) == p["fields"]:
+                continue
+            nuevos.append(p)
+            marcas.append((k, dict(p["fields"])))
+    if len(puntos) > len(nuevos):
+        _metr_suma("escrituras", "puntos_sin_cambios", len(puntos) - len(nuevos))
+    return nuevos, marcas
+
+
+def _recuerda_escritos(marcas):
+    with _YA_ESCRITO_LOCK:
+        for k, v in marcas:
+            _YA_ESCRITO[k] = v
+        if len(_YA_ESCRITO) > _YA_ESCRITO_TOPE:
+            corte = (time.time() - _YA_ESCRITO_DIAS * 86400) * 1e9
+            for k in [k for k in _YA_ESCRITO if k[2] < corte]:
+                del _YA_ESCRITO[k]
+            if len(_YA_ESCRITO) > _YA_ESCRITO_TOPE:     # nunca debería pasar
+                _YA_ESCRITO.clear()
+
+
 def _esod_hist_save(geo3, mac, metric, t, v):
     """
     Graba en la BD de análisis los valores horarios que han pasado el rango
@@ -658,12 +787,14 @@ def _esod_hist_save(geo3, mac, metric, t, v):
             "time": int(ti) * 1000000000,
             "fields": {"v": float(vi)},
         })
+    puntos, marcas = _sin_repetidos(puntos)
     if not puntos:
         return
     try:
         c = _esod_db()
         c.write_points(puntos)
         c.close()
+        _recuerda_escritos(marcas)       # solo si se escribió de verdad
     except Exception as e:
         log.debug("esod: no pude grabar histórico %s/%s: %s", geo3, metric, e)
 
@@ -754,10 +885,17 @@ def _esod_rescata(t, v, cand, hist_m):
     return r_hist, r_run
 
 # ── Repositorio de referencia oficial (fuente futura de TPB-D) ───────────────
-def _ref_hist_save(geo3, provider, series):
+def _ref_hist_save(geo3, provider, series, mac=None):
     """
     Guarda la serie horaria de la cabina oficial en la BD de análisis. Idempotente
     por timestamp, igual que esod_history. series = {metrica: {epoch_hora: valor}}.
+
+    Tag 'mac' (1.9.0): solo en la referencia buscada para UN sensor. El análisis
+    de cada sensor busca cabinas alrededor de ESE sensor, y hasta la 1.8.2 lo
+    guardaba con los mismos tags que la zona: InfluxDB sobrescribía la serie de
+    la zona y en cada hora quedaba la del último sensor analizado (en ezt,
+    Barakaldo o Galdakao según el orden). La serie de zona no lleva 'mac', como
+    siempre, y quien la lee filtra con "mac" = ''.
     """
     if not REF_HIST_ENABLE or not series:
         return
@@ -767,21 +905,26 @@ def _ref_hist_save(geo3, provider, series):
             if val is None:
                 continue
             try:
+                tags = {"geo3": geo3, "provider": provider or "oficial",
+                        "metric": m}
+                if mac:
+                    tags["mac"] = mac
                 puntos.append({
                     "measurement": "ref_history",
-                    "tags": {"geo3": geo3, "provider": provider or "oficial",
-                             "metric": m},
+                    "tags": tags,
                     "time": int(th) * 1000000000,
                     "fields": {"v": float(val)},
                 })
             except (TypeError, ValueError):
                 continue
+    puntos, marcas = _sin_repetidos(puntos)
     if not puntos:
         return
     try:
         c = _esod_db()
         c.write_points(puntos, batch_size=5000)
         c.close()
+        _recuerda_escritos(marcas)       # solo si se escribió de verdad
     except Exception as e:
         log.debug("ref_history: no pude grabar %s: %s", geo3, e)
 
@@ -801,7 +944,9 @@ def ref_history_state(geo3=None):
     out = {}
     try:
         c = _esod_db()
-        w = f"WHERE time > now() - {REF_HIST_DAYS}d"
+        # solo la serie de ZONA: las de cada sensor (tag mac, 1.9.0)
+        # multiplicarían las horas y darían por completos días que no lo son
+        w = f"WHERE time > now() - {REF_HIST_DAYS}d AND \"mac\" = ''"
         if geo3:
             w += f" AND \"geo3\"='{geo3}'"
         res = c.query(f'SELECT COUNT("v") AS n FROM "ref_history" {w} '
@@ -2922,7 +3067,7 @@ def zone_statistics(geo3, hours, mac=None):
         try:
             lo_m, hi_m = METRICS[m]["range"]
             ok_m = (v >= lo_m) & (v <= hi_m)
-            _esod_hist_save(geo3, mac, m, t[ok_m], v[ok_m])
+            _persistir(_esod_hist_save, geo3, mac, m, t[ok_m], v[ok_m])
         except Exception as e:
             log.debug("esod: histórico %s/%s no grabado: %s", geo3, m, e)
         tc, vc, info = clean_series(t, v, m, hist=hist)
@@ -3023,8 +3168,8 @@ def zone_statistics(geo3, hours, mac=None):
                             info["corrected_last"] = round(lv * info["factor"], 2)
                             info["raw_last"] = lv
                     result["pm_corrections"] = corr
-                    _save_pm_factor_history(geo3, corr, basis=_cams_basis(),
-                                            mac=mac)
+                    _persistir(_save_pm_factor_history, geo3, corr,
+                               basis=_cams_basis(), mac=mac)
         except Exception as e:
             log.warning("comparacion CAMS no disponible para %s: %s", geo3, e)
     # comparación con estaciones OFICIALES como 2ª referencia. Cadena:
@@ -3046,7 +3191,8 @@ def zone_statistics(geo3, hours, mac=None):
                 # guarda la serie horaria de cabina: es el material del que
                 # TPB-D construye su subespacio, y hasta ahora se tiraba
                 try:
-                    _ref_hist_save(geo3, off_meta.get("provider"), off)
+                    _persistir(_ref_hist_save, geo3,
+                               off_meta.get("provider"), off, mac=mac)
                 except Exception as e:
                     log.debug("ref_history no grabado para %s: %s", geo3, e)
                 off_comp = compare_with_reference(series_clean, off)
@@ -3087,8 +3233,8 @@ def zone_statistics(geo3, hours, mac=None):
                                 entry["corrected_last"] = round(
                                     lv * info["factor"], 2)
                                 entry["raw_last"] = lv
-                        _save_pm_factor_history(geo3, corr_off, basis=prov,
-                                                mac=mac)
+                        _persistir(_save_pm_factor_history, geo3, corr_off,
+                                   basis=prov, mac=mac)
         except Exception as e:
             log.warning("comparacion oficial no disponible para %s: %s", geo3, e)
     # P1.2: corrección de PM por humedad — modelo lineal + fórmula Malm/EPA
@@ -3181,7 +3327,9 @@ def zone_statistics(geo3, hours, mac=None):
         stats_by_metric, confidence,
         prev_alerts=_last_alerts.get(_clave_al),
         series_recent=series_clean)
-    _last_alerts[_clave_al] = result["alerts"]
+    # el estado de las alertas (persistencia/histéresis) es del ciclo: una
+    # consulta lo lee, pero no lo cambia
+    _persistir(_last_alerts.__setitem__, _clave_al, result["alerts"])
     # P2.3: episodios sostenidos — excluye métricas no_fiable (misma lógica
     # que las alertas, confidence ya calculada aquí)
     result["episodes"] = detect_episodes(series_clean, confidence)
@@ -3995,7 +4143,9 @@ def _load_ref_history(days, diag=None):
     c = None
     try:
         c = _esod_db()
-        w = f'WHERE time > now() - {days}d AND "metric" = \'pm25\''
+        # solo la serie de zona: sin tag "mac" (las de sensor lo llevan, 1.9.0)
+        w = (f'WHERE time > now() - {days}d AND "metric" = \'pm25\' '
+             f'AND "mac" = \'\'')
         res = c.query(f'SELECT mean("v") AS v FROM "ref_history" {w} '
                       f'GROUP BY "geo3", "provider", time(1h) fill(none)')
         for (_m, tags), pts in res.items():
@@ -4236,7 +4386,11 @@ def publish_site():
             z["sensors"] = sens_list
             # notas de zona: consenso entre sensores, rosa, CAQI, episodios y corr. ambiental
             try:
-                zst = zone_statistics(g, PUBLISH_HOURS)
+                # la del análisis de este ciclo si la hay (misma zona y
+                # ventana); si no, se calcula como antes
+                zst = _stats_del_ciclo(g, None, PUBLISH_HOURS)
+                if zst is None:
+                    zst = zone_statistics(g, PUBLISH_HOURS)
                 if zst:
                     cross = zst.get("cross_sensor") or {}
                     if cross.get("notes"):
@@ -4294,6 +4448,7 @@ def analyze_zone_full(geo3, hours, mac=None, skip_weather=False):
     zs = zone_statistics(geo3, hours, mac=mac)
     if not zs:
         return None
+    _guarda_stats_ciclo(geo3, mac, hours, zs)
     weather = None
     if not skip_weather:
         try:
@@ -5530,7 +5685,7 @@ def scheduled_analysis():
     Tier 3 (< TIER3_HOURS): solo estadística, sin meteo ni rosa, cada 6 ciclos.
     Tier 4 (históricas): una vez al día, solo estadística.
     """
-    with _metricas("ciclo") as m:
+    with _metricas("ciclo") as m, _contexto_ciclo():
         _ciclo(m)
 
 
