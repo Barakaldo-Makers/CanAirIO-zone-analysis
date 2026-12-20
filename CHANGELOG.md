@@ -3,6 +3,71 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.9.1] — 2026-12-20
+
+### Cambiado
+- **El ciclo corre a minutos fijos: las :05 y las :35.** Antes corría cada
+  `ANALYSIS_INTERVAL` segundos contados desde el arranque, así que su hora
+  dependía de cuándo se reiniciaba el contenedor.
+  - El 19-dic los ciclos iban a las :18 y las :48, y `canairio-sync` importaba
+    a las :25. El de las :48 veía la tanda nueva y el de las :18 no veía nada
+    nuevo de los nodos.
+  - Así, la mitad de las publicaciones repetían datos, y la web llegaba a
+    enseñar lecturas de 83 minutos.
+  - Se ve en las métricas medidas con la 1.9.0:
+    - ciclos de las :48: 112–125 llamadas de escritura;
+    - ciclos de las :18: 12–25 llamadas de escritura.
+- **Cómo se programa ahora:**
+  - `ANALYSIS_MINUTES` (sintaxis cron; por defecto `5,35`) fija los minutos,
+    cinco después de que el sync importe a las :00 y las :30.
+  - Al arrancar se lanza un ciclo a los 15 s, pero solo si el siguiente
+    programado queda a más de 10 minutos. Así nunca coinciden dos (el más
+    largo medido duró 193 s).
+  - Con `ANALYSIS_MINUTES` vacío o no válido, se programa como antes.
+  - Si el planificador llega tarde, el ciclo corre igual, una sola vez:
+    `coalesce` y 5 minutos de margen.
+- **Lo que cuesta:** el historial horario de los nodos se escribe en todos los
+  ciclos, no en uno de cada dos. Se esperan unos 350–500 puntos por ciclo,
+  todavía un 95 % menos que con la 1.8.2.
+
+### Sincronizador (`canairio-sync`, fuera de este repositorio)
+- **Importa a las :00 y las :30** (`SYNC_MINUTES`, por defecto `0,30`) en
+  lugar de dormir 3600 s tras cada importación. Esa espera se corría 1–2 s
+  por hora y cambiaba con cada reinicio. Con `SYNC_MINUTES` vacío vuelve a
+  `INTERVAL_SECONDS`.
+- **Repasa los últimos 5 minutos ya importados** (`OVERLAP_SECONDS=300`).
+  Una lectura que llegara al remoto después de cerrarse la ventana se
+  perdía para siempre, porque la siguiente empezaba justo después. Al
+  sincronizar el doble de veces hay el doble de cortes, así que el solape
+  hace más falta. Reimportar un punto lo sobrescribe igual, sin duplicar.
+
+### Añadido
+- Pruebas `test_programacion.py` (16): minutos fijos, ciclo de arranque,
+  vuelta al intervalo y APScheduler real en pausa.
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **La referencia oficial de PM2.5, en la gráfica y en el CSV.** `history.json`
+  trae `ref_pm25`, `ref_source` y `ref_n` desde la 1.8.1, pero el visor no
+  los usaba.
+  - La gráfica de PM2.5 dibuja la referencia con una línea discontinua, sin
+    unir huecos. El tooltip dice de qué proveedor es cada hora.
+  - Una nota bajo la gráfica dice en cuántas horas hay referencia y de
+    quién. En las horas con los dos datos da la mediana de nodo/oficial y
+    la correlación de Spearman, con un mínimo de 12 pares, como el backend.
+    Son valores de los 30 días publicados, sin corregir.
+  - Si un pico aplasta la escala (433 µg/m³ en `ezt` el 2-dic), el eje se
+    corta en 1,5 × el percentil 99 y la nota lo dice. El tooltip da el valor
+    real.
+  - El CSV del histórico de zona añade `ref_pm25`, `ref_source` y `ref_n`,
+    vacías en las horas sin referencia.
+- **La EEA en las etiquetas de fuente.** `u33` se valida contra la EEA desde
+  la 1.8.2, pero la tarjeta y la tabla de contraste decían «modelo CAMS».
+- **«Sin cabina a menos de 25 km» solo cuando es verdad.** `state.json` pone
+  `ref_source = "cams"` cuando la zona no se ha podido validar contra una
+  cabina, también si sus nodos no miden nada comparable (`c3n`: solo ruido,
+  con OpenAQ disponible). Si `history.json` tiene referencia para la zona, la
+  tarjeta lo dice.
+
 ## [1.9.0] — 2026-12-18
 
 Segunda tanda de `REVISION_FINAL_CANAIRIO.md`: separar el cálculo de la
@@ -802,4 +867,3 @@ Makers, con las correcciones de validación documentadas en
 - **Episodios** de humedad y temperatura, que no son episodios de contaminación.
 - La tabla web marcaba los valores fuera de rango con el rojo de «crítico», que
   se lee como contaminación alta cuando significa sensor averiado.
-  

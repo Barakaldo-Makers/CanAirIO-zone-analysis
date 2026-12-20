@@ -80,6 +80,9 @@ services:
       - ANALYSIS_MODE=rules
 
       # ── Ciclo de análisis ─────────────────────────────────────────
+      # A minutos fijos (cron): 5 min después de que canairio-sync importe
+      # (:00 y :30). Vacío = cada ANALYSIS_INTERVAL s desde el arranque.
+      - ANALYSIS_MINUTES=${ANALYSIS_MINUTES:-5,35}
       - ANALYSIS_INTERVAL=${ANALYSIS_INTERVAL}
       - DEFAULT_HOURS=48
 

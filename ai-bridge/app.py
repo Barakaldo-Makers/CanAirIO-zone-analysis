@@ -106,6 +106,15 @@ TELEGRAM_THREAD_ID = os.getenv("TELEGRAM_THREAD_ID", "")
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "8"))  # hora local
 
 ANALYSIS_INTERVAL = int(os.getenv("ANALYSIS_INTERVAL", "1800"))   # s (30 min)
+# Minutos de cada hora a los que corre el ciclo (sintaxis cron: "5,35",
+# "*/30"...). Por defecto :05 y :35, cinco minutos después de que
+# canairio-sync importe los datos de los nodos (:00 y :30). Vacío: lo de
+# antes, cada ANALYSIS_INTERVAL segundos contados desde el arranque, con lo
+# que la hora del ciclo dependía de cuándo se reiniciaba el contenedor.
+ANALYSIS_MINUTES  = os.getenv("ANALYSIS_MINUTES", "5,35").strip()
+# Al arrancar se lanza un ciclo enseguida solo si el siguiente programado
+# queda a más de esto: así nunca coinciden dos (el más largo medido, 193 s).
+ARRANQUE_MARGEN_S = 600
 MAX_ZONES         = int(os.getenv("MAX_ZONES", "0"))    # 0 = sin límite (tiers)
 DEFAULT_HOURS     = int(os.getenv("DEFAULT_HOURS", "48"))
 ACTIVE_WINDOW_H   = int(os.getenv("ACTIVE_WINDOW_H", "24"))  # ventana para "zona activa"
@@ -5733,25 +5742,57 @@ def _ciclo(m):
     except Exception as e:
         log.error("[AI] ciclo fallido: %s", e)
 
-if __name__ == "__main__":
+def _programa_ciclos(sch, ahora=None):
+    """
+    Programa el ciclo en 'sch' y devuelve cómo, para el log de arranque.
+
+    Con ANALYSIS_MINUTES (por defecto "5,35") corre a esos minutos de cada
+    hora, y además una vez al arrancar si el siguiente queda a más de
+    ARRANQUE_MARGEN_S. Si ANALYSIS_MINUTES está vacío o no vale, cada
+    ANALYSIS_INTERVAL segundos desde el arranque, como hasta la 1.9.0.
+    """
     from datetime import datetime, timedelta
+    ahora = ahora or datetime.now(sch.timezone)
+    if ANALYSIS_MINUTES:
+        from apscheduler.triggers.cron import CronTrigger
+        try:
+            disparo = CronTrigger(minute=ANALYSIS_MINUTES, timezone=sch.timezone)
+        except ValueError as e:
+            log.error("ANALYSIS_MINUTES=%r no vale (%s): ciclo cada %d s",
+                      ANALYSIS_MINUTES, e, ANALYSIS_INTERVAL)
+            disparo = None
+        if disparo is not None:
+            # coalesce + margen: si el planificador llega tarde (máquina
+            # cargada) el ciclo corre igual, una sola vez, en vez de perderse
+            sch.add_job(scheduled_analysis, disparo, id="ciclo",
+                        coalesce=True, misfire_grace_time=300)
+            siguiente = disparo.get_next_fire_time(None, ahora)
+            if (siguiente - ahora).total_seconds() > ARRANQUE_MARGEN_S:
+                sch.add_job(scheduled_analysis, "date", id="ciclo_arranque",
+                            run_date=ahora + timedelta(seconds=15))
+                return f"minutos {ANALYSIS_MINUTES} + uno al arrancar"
+            return f"minutos {ANALYSIS_MINUTES}"
+    sch.add_job(scheduled_analysis, "interval", seconds=ANALYSIS_INTERVAL,
+                id="ciclo", next_run_time=ahora + timedelta(seconds=15))
+    return f"cada {ANALYSIS_INTERVAL} s"
+
+if __name__ == "__main__":
     from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
     sch = BackgroundScheduler()
-    sch.add_job(scheduled_analysis, "interval", seconds=ANALYSIS_INTERVAL,
-                next_run_time=datetime.now() + timedelta(seconds=15))
+    programa = _programa_ciclos(sch)
     sch.add_job(daily_summary, "cron", hour=DAILY_SUMMARY_HOUR, minute=0)
 
     def _ciclo_omitido(ev):
         # el ciclo anterior seguía en marcha (max_instances=1) o no se pudo
-        # lanzar a su hora: si pasa, el ciclo dura más que ANALYSIS_INTERVAL
+        # lanzar a su hora: si pasa, el ciclo dura más que el hueco entre dos
         _ciclos_omitidos["n"] += 1
         log.warning("[métricas] ejecución omitida de %s (%d desde el arranque)",
                     ev.job_id, _ciclos_omitidos["n"])
     sch.add_listener(_ciclo_omitido, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
     sch.start()
-    log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo=%ds | "
+    log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo: %s | "
              "tiers=%d/%d/%dh | historico=%s | telegram=%s | resumen=%02d:00",
-             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, ANALYSIS_INTERVAL,
+             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, programa,
              TIER1_HOURS, TIER2_HOURS, TIER3_HOURS, ANALYSIS_DB,
              "on" if (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID) else "off",
              DAILY_SUMMARY_HOUR)

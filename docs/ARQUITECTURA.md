@@ -13,7 +13,7 @@
 
 ## 1. Visión general en una frase
 
-Un sincronizador replica cada hora los datos de la red mundial CanAirIO a un
+Un sincronizador replica cada media hora los datos de la red mundial CanAirIO a un
 InfluxDB local; un servicio de análisis los procesa con estadística rigurosa,
 los valida contra referencias externas y publica los resultados en una web
 estática de GitHub Pages y en avisos de Telegram.
@@ -100,12 +100,14 @@ de este repositorio. El resto pertenece al despliegue completo original.
 ┌─────────────────────────────┐
 │  InfluxDB remoto CanAirIO   │  influxdb.canair.io:8086
 └──────────────┬──────────────┘
-               │ sync.py — cada hora, incremental, SIN filtro geográfico
+               │ sync.py — a las :00 y :30 (SYNC_MINUTES), incremental con
+               │ 5 min de solape, SIN filtro geográfico
                ▼
 ┌─────────────────────────────┐
 │  InfluxDB local "canairio"  │
 └──────────────┬──────────────┘
-               │ app.py — cada 30 min (ANALYSIS_INTERVAL)
+               │ app.py — a las :05 y :35 (ANALYSIS_MINUTES), 5 min
+               │ después de cada importación
                ▼
    ┌───────────────────────────────────────────┐
    │  PIPELINE DE ANÁLISIS (ver sección 6)     │
@@ -290,6 +292,16 @@ La web (`index.html`) se sirve desde GitHub Pages:
 Contiene: mapa Leaflet con un marcador por sensor y flujo de viento animado,
 tarjetas por zona expandibles con el análisis de cada sensor, gráficas de
 evolución y tabla global de sensores con búsqueda y orden.
+
+**La referencia oficial en el visor.**
+- La gráfica de PM2.5 dibuja `ref_pm25` con una línea discontinua; el tooltip
+  da el proveedor de cada hora.
+- Debajo, una nota da la cobertura y, en las horas con los dos datos, la
+  mediana de nodo/oficial y la correlación de Spearman de los 30 días.
+- Si un pico aplasta la escala, el eje se corta en 1,5 × p99 y la nota lo
+  avisa.
+- El CSV del histórico de zona (`dlCsv`) lleva las columnas `t, geo3, aqi,
+  pm25, noise_db, status, ref_pm25, ref_source, ref_n`.
 
 ### Rosas de la web (1.7.0)
 
