@@ -126,6 +126,19 @@ XGC_VARS = {"polvo": "aod550_dust", "sal_marina": "aod550_ss",
             "carbono_negro": "aod550_bc", "organico": "aod550_oc",
             "sulfato_nitrato": "aod550_sna"}
 
+# Nombres con los que se publican los componentes (state.json, web). El de
+# "sulfato_nitrato" es sulfato-nitrato-amonio (SNA): el aod550_sna de XGC.
+COMPONENTES_PUB = {"sulfato_nitrato": "sna", "organico": "organic",
+                   "polvo": "dust", "sal_marina": "sea_salt",
+                   "carbono_negro": "black_carbon"}
+# Resumen publicable (brief del 20-dic): ventana de horas comunes a los cinco
+# componentes, mínimo de horas para darlo por completo y umbral de señal. Por
+# debajo del umbral el reparto es poco concluyente; NUNCA "aire limpio": un
+# AOD de columna bajo no dice nada del aire a ras de suelo.
+AOD_VENTANA_H = int(os.getenv("AOD_VENTANA_H", "24"))
+AOD_MIN_HORAS = int(os.getenv("AOD_MIN_HORAS", "18"))
+AOD_UMBRAL_SENAL = float(os.getenv("AOD_UMBRAL_SENAL", "0.1"))
+
 # rejilla por defecto (L1440x721); se sobreescribe con la de la página info
 _REJILLA_DEF = {"lat0": -90.0, "dlat": 0.25, "nlat": 721,
                 "lon0": -180.0, "dlon": 0.25, "nlon": 1440}
@@ -474,8 +487,40 @@ def a_unidades(metrica, x):
 # que faltan. Así, tras el primer llenado, cada refresco son unas pocas
 # horas nuevas. La clave incluye t0: si la NASA rebasara el eje, lo
 # guardado se descarta en vez de mezclarse.
+_dir_cache_efectivo = [None]
+
+
+def dir_cache():
+    """
+    GEOSCF_CACHE_DIR si se puede escribir en ella (en producción, un volumen:
+    /cache/geoscf). Si no (la carpeta del host no existe y Docker la creó
+    como root), /tmp/geoscf-cache con un aviso: funciona, pero se pierde al
+    recrear el contenedor. Mismo criterio que la caché de la EEA.
+    """
+    if _dir_cache_efectivo[0]:
+        return _dir_cache_efectivo[0]
+    error = None
+    for d in dict.fromkeys((GEOSCF_CACHE_DIR, "/tmp/geoscf-cache")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            prueba = os.path.join(d, ".escribible.%d" % os.getpid())
+            with open(prueba, "w") as f:
+                f.write("ok")
+            os.remove(prueba)
+        except OSError as e:
+            error = e
+            continue
+        if d != GEOSCF_CACHE_DIR:
+            log.warning("GEOS-CF: no puedo escribir en %s (%s); caché en %s, "
+                        "que se pierde al recrear el contenedor",
+                        GEOSCF_CACHE_DIR, error, d)
+        _dir_cache_efectivo[0] = d
+        return d
+    raise OSError("GEOS-CF: ninguna carpeta de caché escribible (%s)" % error)
+
+
 def _ruta_celda(coleccion, iy, ix):
-    return os.path.join(GEOSCF_CACHE_DIR, "%s_%d_%d.json" % (coleccion, iy, ix))
+    return os.path.join(dir_cache(), "%s_%d_%d.json" % (coleccion, iy, ix))
 
 
 def _carga_celda(coleccion, iy, ix, t0):
@@ -504,8 +549,8 @@ def _guarda_celda(coleccion, iy, ix, c, n_tiempo):
         for i in [i for i in s if i < lim]:
             del s[i]
     try:
-        os.makedirs(GEOSCF_CACHE_DIR, exist_ok=True)
         ruta = _ruta_celda(coleccion, iy, ix)
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
         tmp = ruta + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"t0": c["t0"],
@@ -688,6 +733,73 @@ def resumen_componentes(comp, horas=24):
             "aod": {k: round(v, 4) for k, v in sorted(medias.items())},
             "fraccion": {k: round(v / total, 2) for k, v in sorted(medias.items())},
             "dominante": dom}
+
+
+def resumen_aod(comp, horas=None, min_horas=None, umbral=None):
+    """
+    Resumen PUBLICABLE del AOD a 550 nm por componente.
+
+    - Ventana de 'horas' horas que acaba en la última hora en la que los
+      cinco componentes tienen dato (no "ahora": el análisis llega tarde).
+    - Las medias se hacen sobre las horas COMUNES de la ventana, las mismas
+      para todos, para que el reparto sume 1 sin mezclar ventanas distintas.
+      Se informa de la cobertura de cada componente.
+    - aod_total = suma de las medias; fractions = media / total (0..1).
+    - Estados: 'unavailable' (sin horas comunes), 'partial' (menos de
+      min_horas comunes), 'low_signal' (total bajo el umbral: el reparto es
+      poco concluyente), 'ok'. 'flags' lleva todos los que apliquen.
+    - valid_from / valid_until en epoch: inicio de la primera hora y FIN de
+      la última media horaria de la ventana.
+
+    Es COLUMNA y es MODELO: dice qué tipo de aerosol ve GEOS-CF en toda la
+    atmósfera, no cuánto respira el sensor ni de dónde viene.
+    """
+    horas = int(horas or AOD_VENTANA_H)
+    min_horas = AOD_MIN_HORAS if min_horas is None else int(min_horas)
+    umbral = AOD_UMBRAL_SENAL if umbral is None else float(umbral)
+    series = {}
+    for k, pub in COMPONENTES_PUB.items():
+        s = (comp or {}).get(k) or {}
+        series[pub] = {int(t): float(v) for t, v in s.items() if v is not None}
+    faltan = sorted(pub for pub, s in series.items() if not s)
+    if faltan:
+        return {"status": "unavailable", "flags": ["unavailable"],
+                "window_hours": horas,
+                "reason": "sin datos de: " + ", ".join(faltan)}
+    comunes_todas = set.intersection(*(set(s) for s in series.values()))
+    if not comunes_todas:
+        return {"status": "unavailable", "flags": ["unavailable"],
+                "window_hours": horas,
+                "reason": "los componentes no tienen ninguna hora en común"}
+    fin = max(comunes_todas)
+    desde = fin - (horas - 1) * 3600
+    ventana = [desde + i * 3600 for i in range(horas)]
+    comunes = [t for t in ventana if t in comunes_todas]
+    cobertura = {pub: sum(1 for t in ventana if t in s)
+                 for pub, s in series.items()}
+    medias = {pub: max(0.0, sum(s[t] for t in comunes) / len(comunes))
+              for pub, s in series.items()}
+    total = sum(medias.values())
+    flags = []
+    if len(comunes) < min_horas:
+        flags.append("partial")
+    if total < umbral:
+        flags.append("low_signal")
+    status = flags[0] if flags else "ok"
+    out = {"status": status, "flags": flags or ["ok"],
+           "window_hours": horas, "valid_from": desde,
+           "valid_until": fin + 3600, "common_hours": len(comunes),
+           "min_common_hours": min_horas, "coverage": cobertura,
+           "aod_total": round(total, 4),
+           "aod": {k: round(v, 4) for k, v in medias.items()},
+           "signal_threshold": umbral}
+    if total > 0:
+        out["fractions"] = {k: round(v / total, 3) for k, v in medias.items()}
+        out["dominant"] = max(medias, key=medias.get)
+    else:
+        out["fractions"] = None
+        out["dominant"] = None
+    return out
 
 
 # ── cotejo ──────────────────────────────────────────────────────────────────

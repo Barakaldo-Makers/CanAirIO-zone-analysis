@@ -409,6 +409,56 @@ ciclo = fuente.split("def _ciclo(", 1)[1].split("\ndef ", 1)[0]
 check("D2 el ciclo tampoco", not any(x in ciclo for x in
                                      ("aerosol", "fetch_components")))
 
+# ─────────────────────────────────────────────────────────────────────────────
+print("== E. acciones caras protegidas (ADMIN_TOKEN) ==")
+LLAMADO = []
+app.refresca_aerosoles = lambda zonas=None, ahora=None: (
+    LLAMADO.append("aerosoles") or {"zonas": {}, "celdas": 0, "segundos": 0})
+app.publish_site = lambda: (LLAMADO.append("publicar") or (1, 1))
+app.scheduled_analysis = lambda: LLAMADO.append("ciclo")
+app.telegram_send = lambda txt: (LLAMADO.append("telegram") or True)
+app.daily_summary = lambda: LLAMADO.append("resumen")
+cli = app.app.test_client()
+CLAVE = "prueba-1234567890"   # de prueba, no es una credencial
+
+
+def pide(url, token=None):
+    LLAMADO.clear()
+    h = {"X-Admin-Token": token} if token is not None else {}
+    r = cli.get(url, headers=h)
+    return r.status_code, list(LLAMADO), r.get_json()
+
+
+for sin in ("", "CHANGE_ME"):
+    app.ADMIN_TOKEN = sin
+    nombre = "sin ADMIN_TOKEN" if not sin else "ADMIN_TOKEN=CHANGE_ME"
+    st, ll, j = pide("/aerosoles-debug?refrescar=1", token="CHANGE_ME")
+    check(f"E1 {nombre}: ?refrescar=1 cerrado (403) y no refresca",
+          st == 403 and not ll and "ADMIN_TOKEN" in j["error"], (st, ll, j))
+    st, ll, _ = pide("/aerosoles-debug")
+    check(f"E2 {nombre}: ver el estado sigue abierto", st == 200 and not ll, st)
+    res = [pide(u)[:2] for u in ("/publish", "/run-cycle", "/telegram/test",
+                                   "/summary/daily")]
+    check(f"E3 {nombre}: /publish, /run-cycle, /telegram/test y "
+          "/summary/daily abiertos, como hasta ahora",
+          res == [(200, ["publicar"]), (200, ["ciclo"]), (200, ["telegram"]),
+                  (200, ["resumen"])], res)
+
+app.ADMIN_TOKEN = CLAVE
+for url, que in (("/aerosoles-debug?refrescar=1", "aerosoles"),
+                 ("/publish", "publicar"), ("/run-cycle", "ciclo"),
+                 ("/telegram/test", "telegram"), ("/summary/daily", "resumen")):
+    st0, ll0, _ = pide(url)
+    st1, ll1, _ = pide(url, token="otro")
+    st2, ll2, _ = pide(url, token=CLAVE)
+    check(f"E4 con ADMIN_TOKEN, {url}: sin cabecera 403, mal 403, bien 200",
+          (st0, st1, st2) == (403, 403, 200) and not ll0 and not ll1
+          and ll2 == [que], ((st0, ll0), (st1, ll1), (st2, ll2)))
+st, ll, j = pide("/aerosoles-debug?refrescar=1", token="otro")
+check("E5 la respuesta de rechazo no enseña el token",
+      CLAVE not in json.dumps(j), j)
+app.ADMIN_TOKEN = ""
+
 shutil.rmtree(CACHE, ignore_errors=True)
 print()
 if FALLOS:

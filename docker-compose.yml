@@ -114,6 +114,10 @@ services:
       # tarea aparte a las :20, 240 s como mucho por ejecución
       - AEROSOLES_MINUTE=20
       - AEROSOLES_BUDGET_S=240
+      # Token para las acciones caras o que publican o avisan (/run-cycle,
+      # /publish, /telegram/test, /summary/daily, /aerosoles-debug?refrescar=1):
+      # cabecera X-Admin-Token. El valor va en .env, nunca aquí.
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - ALERT_HYSTERESIS=0.10
 
       # ── Detección de congelados (db, tmp, hum) ────────────────────

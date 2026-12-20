@@ -3,6 +3,45 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.10.2] — 2026-12-20
+
+Lo que encontró la auditoría externa del 20-dic sobre los repositorios
+publicados (motor `8e61304`, visor `cf53c38`).
+
+### Corregido
+- **El repositorio no tenía la `geoscf.py` de la 1.10.0.** `app.py` llama a
+  `geoscf.resumen_aod()`, pero el `geoscf.py` subido era el de la 1.9.1, así
+  que `test_aerosoles.py` fallaba con `AttributeError`.
+  - El servidor sí tenía la buena: su refresco del 20-dic a las 11:43 UTC
+    generó los resúmenes que salen en el log.
+  - Esta entrega vuelve a incluir `geoscf.py` (sha256 `c85c1002…`) y
+    `scripts/sonda-polvo-cams.sh`, que tampoco estaba en el repositorio.
+
+### Cambiado
+- **Acciones caras, que publican o que envían avisos, con token
+  (`ADMIN_TOKEN`).** El puerto 5000 no tiene autenticación. Las rutas
+  afectadas piden la cabecera `X-Admin-Token`, que se compara en tiempo
+  constante:
+  - `/aerosoles-debug?refrescar=1` (hasta 240 s contra la NASA) **exige el
+    token siempre**: sin `ADMIN_TOKEN` está desactivado. Ver el estado, sin
+    `refrescar`, sigue abierto.
+  - `/run-cycle`, `/publish`, `/telegram/test` y `/summary/daily` lo exigen
+    **si está definido**. Si no lo está, siguen abiertas como hasta ahora,
+    para no romper el uso actual, y el arranque lo avisa en el log.
+  - `CHANGE_ME`, el valor de `.env.example`, cuenta como no definido.
+  - La respuesta 403 no repite el token.
+  - La línea de arranque dice `admin: token` o `admin: sin token`.
+- `docker-compose.yml`: `ADMIN_TOKEN=${ADMIN_TOKEN:-}`. `.env.example`:
+  `ADMIN_TOKEN=CHANGE_ME`, con cómo generarlo.
+- Pruebas: sección E de `test_aerosoles.py`.
+
+### Aclaración sobre las fechas
+- **La fecha es la real.** La auditoría daba por hecho que el día era el
+  17-dic, pero era el 20-dic-2026: es la fecha de los logs del servidor
+  (`2026-12-20 11:43:36`) y la de los commits.
+- **Las cifras de producción son de ese día:** el primer refresco y la sonda
+  del polvo.
+
 ## [1.10.1] — 2026-12-20
 
 ### Corregido

@@ -48,6 +48,7 @@ import datetime as _dt
 import logging
 import threading
 import contextlib
+import hmac
 import collections
 import urllib.parse
 import requests
@@ -5371,6 +5372,37 @@ def eea_debug(geo3=None):
         out["cotejo_error"] = str(e)
     return jsonify(out)
 
+# ── Acciones que cuestan o publican: token de administración ────────────────
+# El puerto 5000 no tiene autenticación. Las rutas que lanzan trabajo caro o
+# publican (refresco de la NASA, ciclo, publicación) piden la cabecera
+# X-Admin-Token con el valor de ADMIN_TOKEN (en .env, nunca en el repo).
+# - ?refrescar=1 de /aerosoles-debug: cerrado si no hay token (es nuevo).
+# - /run-cycle, /publish, /telegram/test y /summary/daily: si hay token, lo
+#   exigen; si no, siguen abiertos como hasta ahora (se avisa al arrancar)
+#   para no romper el uso actual.
+# "CHANGE_ME" (el de .env.example) cuenta como no definido.
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+
+def _admin_activo():
+    return bool(ADMIN_TOKEN) and ADMIN_TOKEN != "CHANGE_ME"
+
+
+def _admin_ok():
+    if not _admin_activo():
+        return False
+    dado = request.headers.get("X-Admin-Token", "")
+    return hmac.compare_digest(dado.encode("utf-8"), ADMIN_TOKEN.encode("utf-8"))
+
+
+def _admin_denegado(que):
+    motivo = ("falta la cabecera X-Admin-Token o no coincide"
+              if _admin_activo() else
+              "desactivado: define ADMIN_TOKEN en .env y pásalo en la "
+              "cabecera X-Admin-Token")
+    return jsonify({"error": "%s: %s" % (que, motivo)}), 403
+
+
 @app.route("/aerosoles-debug")
 @app.route("/aerosoles-debug/<geo3>")
 def aerosoles_debug(geo3=None):
@@ -5382,6 +5414,8 @@ def aerosoles_debug(geo3=None):
     """
     refresco = None
     if request.args.get("refrescar"):
+        if not _admin_ok():
+            return _admin_denegado("refresco manual de la NASA")
         r = refresca_aerosoles(zonas=[geo3] if geo3 else None)
         refresco = {k: v for k, v in r.items() if k != "zonas"}
     _carga_aerosoles()
@@ -6059,6 +6093,8 @@ def compare_endpoint(geo3):
 
 @app.route("/publish")
 def publish_endpoint():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("publicación manual")
     with _metricas("publicación manual"):
         nz, npts = publish_site()
     return jsonify({"published": bool(nz or npts), "zones": nz, "points": npts,
@@ -6067,18 +6103,24 @@ def publish_endpoint():
 @app.route("/run-cycle")
 def run_cycle_endpoint():
     """Dispara el ciclo de analisis ahora (analiza zonas, guarda historico, avisa)."""
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("ciclo manual")
     with _metricas("ciclo manual"):
         scheduled_analysis()
     return jsonify({"triggered": True})
 
 @app.route("/telegram/test")
 def telegram_test():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("prueba de Telegram")
     ok = telegram_send("\u2705 ai-bridge: prueba de Telegram correcta.")
     return jsonify({"sent": ok,
                     "configured": bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)})
 
 @app.route("/summary/daily")
 def summary_daily_endpoint():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("resumen diario")
     daily_summary()
     return jsonify({"triggered": True})
 
@@ -6190,10 +6232,16 @@ if __name__ == "__main__":
                     "arranque)", ev.job_id, _ciclos_omitidos["n"])
     sch.add_listener(_ciclo_omitido, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
     sch.start()
+    if not _admin_activo():
+        log.warning("ADMIN_TOKEN sin definir: /run-cycle, /publish, "
+                    "/telegram/test y /summary/daily quedan abiertos a quien "
+                    "llegue al puerto 5000, y el refresco manual de "
+                    "aerosoles (?refrescar=1) desactivado")
     log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo: %s | "
-             "aerosoles: %s | "
+             "aerosoles: %s | admin: %s | "
              "tiers=%d/%d/%dh | historico=%s | telegram=%s | resumen=%02d:00",
              INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, programa, programa_aer,
+             "token" if _admin_activo() else "sin token",
              TIER1_HOURS, TIER2_HOURS, TIER3_HOURS, ANALYSIS_DB,
              "on" if (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID) else "off",
              DAILY_SUMMARY_HOUR)

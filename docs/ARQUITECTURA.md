@@ -231,10 +231,15 @@ igual, pero sus escrituras pasan por `_persistir()`:
 > Las estadísticas por métrica se publican como **`statistics`**, no `metrics`
 > (`result["statistics"] = zs["metrics"]`). Confundirlas hace que un verificador
 > informe «0 métricas analizadas» con el análisis correcto.
-/run-cycle                       fuerza un ciclo completo ahora
-/publish                         fuerza la publicación web
-/telegram/test                   prueba de envío
-/summary/daily                   fuerza el resumen diario
+/run-cycle                       fuerza un ciclo completo ahora                  (*)
+/publish                         fuerza la publicación web                       (*)
+/telegram/test                   prueba de envío                                 (*)
+/summary/daily                   fuerza el resumen diario                        (*)
+
+(*) Con ADMIN_TOKEN en .env piden la cabecera X-Admin-Token; sin él siguen
+    abiertas, como antes de la 1.10.2, y el arranque lo avisa en el log.
+    /aerosoles-debug?refrescar=1 exige el token siempre: sin ADMIN_TOKEN está
+    desactivado. El puerto 5000 no tiene más autenticación que esta.
 ```
 
 ### Métricas de ejecución (1.8.0)
@@ -485,9 +490,10 @@ el último snapshot. Mitigado en el servidor descartando horas con `stddev = 0`.
 cp app.py <repo>/ai-bridge/app.py
 cd ~/envmonitor && docker compose up -d --build ai-bridge
 
-# forzar ciclo y publicación
-curl -s http://localhost:5000/run-cycle
-curl -s http://localhost:5000/publish
+# forzar ciclo y publicación (con ADMIN_TOKEN definido, con su cabecera)
+cd ~/envmonitor && TOKEN=$(grep ^ADMIN_TOKEN= .env | cut -d= -f2-)
+curl -s -H "X-Admin-Token: $TOKEN" http://localhost:5000/run-cycle
+curl -s -H "X-Admin-Token: $TOKEN" http://localhost:5000/publish
 
 # ver logs sin el ruido del health check
 docker compose logs ai-bridge --tail 30 | grep -vi "GET /health"
