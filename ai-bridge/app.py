@@ -1736,13 +1736,24 @@ def fetch_reference(geo3, hours, lat=None, lon=None):
     if hit and now - hit[0] < SATCOMP_CACHE_TTL:
         return hit[1]
     past_days = max(1, min(92, (hours // 24) + 1))
-    hourly = ",".join(list(SAT_VARS.values()) + ["aerosol_optical_depth"])
+    variables = list(SAT_VARS.values()) + ["aerosol_optical_depth"]
+    if not _CAMS_POLVO["rechazado"]:
+        variables.append("dust")
     params = {"latitude": round(lat, 4), "longitude": round(lon, 4),
-              "hourly": hourly, "past_days": past_days, "forecast_days": 1,
-              "timezone": "UTC"}
+              "hourly": ",".join(variables), "past_days": past_days,
+              "forecast_days": 1, "timezone": "UTC"}
     r = requests.get(OPEN_METEO_AQ_URL, params=params, timeout=30)
+    if getattr(r, "status_code", 200) == 400 and "dust" in variables:
+        # si la API rechazara 'dust', la referencia CAMS no puede caer por
+        # un dato de contexto: se repite sin él y no se vuelve a pedir
+        log.warning("CAMS: Open-Meteo rechaza 'dust' (%s); se deja de pedir",
+                    r.text[:200])
+        _CAMS_POLVO["rechazado"] = True
+        params["hourly"] = ",".join(v for v in variables if v != "dust")
+        r = requests.get(OPEN_METEO_AQ_URL, params=params, timeout=30)
     r.raise_for_status()
-    h = r.json().get("hourly", {})
+    j = r.json()
+    h = j.get("hourly", {})
     times = h.get("time", [])
     def to_epoch(s):
         return int(time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M"))) \
@@ -1758,8 +1769,70 @@ def fetch_reference(geo3, hours, lat=None, lon=None):
     aod = h.get("aerosol_optical_depth") or []
     out["aod"] = {idx[i]: aod[i] for i in range(len(aod))
                   if i in idx and aod[i] is not None}
+    _guarda_polvo_cams(lat, lon, h, idx,
+                       (j.get("hourly_units") or {}).get("dust"), now)
     _sat_cache[key] = (now, out)
     return out
+
+
+# ── Polvo cerca del suelo (CAMS vía Open-Meteo): contexto, no análisis ──────
+# Llega en la misma petición que la referencia CAMS, pero se guarda APARTE:
+# el dict de referencia lo recorren la comparación y el cotejo, y el polvo
+# no es una métrica de los sensores. Un nulo o un campo ausente NUNCA se
+# convierte en 0: se publica 'unavailable'.
+_CAMS_POLVO = {"rechazado": False}
+_cams_polvo = {}      # (lat, lon redondeados) -> serie y metadatos
+CAMS_POLVO_VIEJO_H = float(os.getenv("CAMS_POLVO_VIEJO_H", "6"))
+
+
+def _clave_punto(lat, lon):
+    return (round(float(lat), 3), round(float(lon), 3))
+
+
+def _guarda_polvo_cams(lat, lon, hourly, idx, unidad, ahora):
+    presente = "dust" in (hourly or {})
+    arr = (hourly or {}).get("dust") or []
+    serie = {}
+    for i, x in enumerate(arr):
+        if i in idx and x is not None:
+            try:
+                serie[idx[i]] = float(x)
+            except (TypeError, ValueError):
+                pass
+    _cams_polvo[_clave_punto(lat, lon)] = {
+        "presente": presente, "unidad": unidad, "serie": serie,
+        "nulos": sum(1 for x in arr if x is None), "recibido": ahora}
+
+
+def polvo_cams_bloque(lat, lon, ahora=None):
+    """Bloque 'cams_dust_surface' de la tarjeta: la última hora modelada que
+    no es futura (la respuesta trae también la previsión de hoy)."""
+    ahora = time.time() if ahora is None else ahora
+    base = {"model": "CAMS via Open-Meteo", "quantity": "dust",
+            "level": "near surface (10 m)", "unit": "µg/m³"}
+    e = _cams_polvo.get(_clave_punto(lat, lon))
+    if _CAMS_POLVO["rechazado"]:
+        return dict(base, status="unavailable",
+                    reason="Open-Meteo rechazó la variable dust")
+    if not e:
+        return dict(base, status="unavailable",
+                    reason="todavía no hay consulta CAMS en este punto")
+    if e.get("unidad"):
+        base["unit"] = e["unidad"]
+    base["retrieved_at"] = _iso_utc(e["recibido"])
+    if not e["presente"]:
+        return dict(base, status="unavailable",
+                    reason="la respuesta no trae la variable dust")
+    pasadas = [t for t in e["serie"] if t <= ahora]
+    if not pasadas:
+        return dict(base, status="unavailable",
+                    reason="sin valores hasta ahora: todos nulos")
+    t = max(pasadas)
+    b = dict(base, status="ok", value=round(e["serie"][t], 1),
+             valid_at=_iso_utc(t))
+    if ahora - t > CAMS_POLVO_VIEJO_H * 3600:
+        b["status"] = "stale"
+    return b
 
 def compare_with_reference(series_clean, reference):
     """
@@ -4243,6 +4316,282 @@ def _diagnostico_ref(diag, ref_hist, claves_analisis, points, t_invalidas=0):
     return resumen
 
 
+# ── Aerosoles: contexto de MODELO para la tarjeta de zona (brief 20-dic) ─────
+# Reparto del AOD a 550 nm por componente según NASA GEOS-CF (flujo de
+# análisis, con retraso) y polvo cerca del suelo según CAMS. NO entra en el
+# análisis: ni en el AQI, ni en las lecturas, ni en la referencia oficial, ni
+# en factores, confianza o alertas. La NASA se consulta solo desde una tarea
+# aparte (:20 por defecto), nunca desde el ciclo ni la publicación, que leen
+# el último resultado guardado.
+AEROSOLES_ENABLED = os.getenv("AEROSOLES_ENABLED", "1") == "1"
+AEROSOLES_MINUTE = os.getenv("AEROSOLES_MINUTE", "20").strip()
+# Presupuesto de TODA la ejecución (todas las celdas). Cada celda gasta como
+# mucho GEOSCF_BUDGET_S y cada petición HTTP GEOSCF_HTTP_TIMEOUT (60 s).
+AEROSOLES_BUDGET_S = float(os.getenv("AEROSOLES_BUDGET_S", "240"))
+# horas que se piden: 48 para que quepan 24 comunes aunque falte alguna
+AEROSOLES_PEDIR_H = int(os.getenv("AEROSOLES_PEDIR_H", "48"))
+_aerosoles = {"zonas": {}, "cargado": False}
+_aerosoles_lock = threading.Lock()          # estado en memoria y fichero
+_aerosoles_en_marcha = threading.Lock()     # un refresco a la vez
+_zonas_publicadas = []
+_ESTADOS_ORDEN = ("unavailable", "stale", "partial", "low_signal", "ok")
+
+
+def _iso_utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _estado_por_flags(flags):
+    for e in _ESTADOS_ORDEN:
+        if e in flags:
+            return e
+    return "ok"
+
+
+def _ruta_aerosoles():
+    try:
+        d = geoscf.dir_cache()
+    except OSError:
+        d = geoscf.GEOSCF_CACHE_DIR
+    return os.path.join(d, "aerosoles.json")
+
+
+def _carga_aerosoles(forzar=False):
+    """Último resultado guardado en disco (sobrevive a reinicios si
+    GEOSCF_CACHE_DIR es un volumen)."""
+    with _aerosoles_lock:
+        if _aerosoles["cargado"] and not forzar:
+            return
+        try:
+            with open(_ruta_aerosoles(), encoding="utf-8") as f:
+                d = json.load(f)
+            _aerosoles["zonas"] = dict(d.get("zonas") or {})
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("[aerosoles] no se pudo leer %s: %s",
+                        _ruta_aerosoles(), e)
+        _aerosoles["cargado"] = True
+
+
+def _guarda_aerosoles():
+    """Escritura atómica: quien lea el fichero ve el anterior o el nuevo,
+    nunca uno a medias."""
+    with _aerosoles_lock:
+        datos = json.dumps({"version": 1, "zonas": _aerosoles["zonas"]},
+                           ensure_ascii=False)
+    ruta = _ruta_aerosoles()
+    tmp = "%s.%d.tmp" % (ruta, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(datos)
+        os.replace(tmp, ruta)
+    except Exception as e:
+        log.warning("[aerosoles] no se pudo guardar %s: %s", ruta, e)
+
+
+def _zonas_para_aerosoles():
+    if _zonas_publicadas:
+        return list(_zonas_publicadas)
+    with _aerosoles_lock:
+        guardadas = list(_aerosoles["zonas"])
+    if guardadas:
+        return guardadas
+    return [z["geo3"] for z in all_zones_tiered() if z.get("tier") == 1]
+
+
+def _bloque_geos_vacio(motivo, ahora):
+    return {"model": "NASA GEOS-CF v2", "quantity": "AOD550", "unit": "1",
+            "status": "unavailable", "flags": ["unavailable"],
+            "reason": motivo, "checked_at": _iso_utc(ahora)}
+
+
+def _bloque_geos(res, celda, ahora):
+    b = {"model": "NASA GEOS-CF v2", "stream": geoscf.GEOSCF_STREAM,
+         "collection": geoscf.GEOSCF_XGC, "quantity": "AOD550", "unit": "1",
+         "window_hours": res["window_hours"],
+         "valid_from": _iso_utc(res["valid_from"]),
+         "valid_until": _iso_utc(res["valid_until"]),
+         "retrieved_at": _iso_utc(ahora), "checked_at": _iso_utc(ahora),
+         "aod_total": res["aod_total"], "aod": res["aod"],
+         "fractions": res["fractions"], "dominant": res["dominant"],
+         "common_hours": res["common_hours"],
+         "min_common_hours": res["min_common_hours"],
+         "coverage": res["coverage"],
+         "signal_threshold": res["signal_threshold"],
+         "flags": [f for f in res["flags"] if f != "ok"],
+         "cell": {k: celda.get(k) for k in ("lat", "lon", "dist_km")}}
+    b["status"] = _estado_por_flags(b["flags"])
+    return b
+
+
+def refresca_aerosoles(zonas=None, ahora=None):
+    """Tarea de fondo (:20): refresca el reparto de AOD de cada zona. Nunca
+    dos a la vez: si ya hay una en marcha, esta no hace nada."""
+    if not (AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED):
+        return {"omitido": "apagado"}
+    if not _aerosoles_en_marcha.acquire(blocking=False):
+        log.warning("[aerosoles] ya hay un refresco en marcha: este se omite")
+        return {"omitido": "otro refresco en marcha"}
+    try:
+        _carga_aerosoles()
+        with _metricas("aerosoles"):
+            return _refresca_aerosoles(zonas, ahora)
+    finally:
+        _aerosoles_en_marcha.release()
+
+
+def _refresca_aerosoles(zonas, ahora):
+    t0 = time.time()
+    ahora = time.time() if ahora is None else ahora
+    zonas = list(zonas or _zonas_para_aerosoles())
+    nuevos = {}                        # geo3 -> (bloque | None, motivo)
+    grupos = {}                        # celda GEOS-CF -> zonas que caen en ella
+    try:
+        ej = geoscf.eje(geoscf.GEOSCF_XGC)
+    except Exception as e:
+        ej = None
+        for g in zonas:
+            nuevos[g] = (None, "eje de la NASA no disponible: %s" % e)
+    # fin de la última hora que la NASA dice tener en XGC: si el resumen
+    # acaba ahí, el dato es tan nuevo como puede ser
+    fin_eje = (geoscf._cubo(ej, ej["n_tiempo"] - 1) + 3600) if ej else None
+    if ej:
+        for g in zonas:
+            try:
+                lat, lon = _punto_ref(g)
+            except Exception as e:
+                nuevos[g] = (None, "sin punto de referencia: %s" % e)
+                continue
+            c = geoscf.celda(lat, lon, ej)
+            gr = grupos.setdefault((c["iy"], c["ix"]),
+                                   {"lat": lat, "lon": lon, "celda": c,
+                                    "zonas": []})
+            gr["zonas"].append(g)
+    for gr in grupos.values():
+        restante = AEROSOLES_BUDGET_S - (time.time() - t0)
+        if restante < 5:
+            for g in gr["zonas"]:
+                nuevos[g] = (None, "presupuesto de %gs agotado"
+                             % AEROSOLES_BUDGET_S)
+            continue
+        try:
+            comp = geoscf.fetch_components(
+                AEROSOLES_PEDIR_H, lat=gr["lat"], lon=gr["lon"],
+                presupuesto=min(geoscf.GEOSCF_BUDGET_S, restante))
+            traza = dict(geoscf._ultima.get(geoscf.GEOSCF_XGC) or {})
+            res = geoscf.resumen_aod(comp)
+        except Exception as e:
+            for g in gr["zonas"]:
+                nuevos[g] = (None, "error: %s" % e)
+            continue
+        if res["status"] == "unavailable":
+            motivo = res.get("reason") or "sin datos"
+            if traza.get("parcial"):
+                motivo += " (%s)" % traza["parcial"]
+            for g in gr["zonas"]:
+                nuevos[g] = (None, motivo)
+            continue
+        # hora de descarga real de esta celda (la tarea puede durar minutos)
+        b = _bloque_geos(res, gr["celda"], ahora + (time.time() - t0))
+        b["checked_at"] = _iso_utc(ahora)
+        if traza.get("parcial"):
+            # El llenado va de lo más nuevo a lo más antiguo: si se corta,
+            # lo que falta suele ser lo VIEJO. Solo es 'stale' si además el
+            # resumen no llega a la última hora que tiene la NASA (en
+            # producción, el 20-dic, d2g salía 'stale' por no haber traído
+            # las 24 h más antiguas de las 48 pedidas, con el dato al día).
+            if fin_eje is not None and res["valid_until"] < fin_eje:
+                b["flags"].append("stale")
+                b["stale_reason"] = traza["parcial"]
+                b["newer_until"] = _iso_utc(fin_eje)
+                b["status"] = _estado_por_flags(b["flags"])
+            else:
+                b["fill_note"] = traza["parcial"]
+        for g in gr["zonas"]:
+            nuevos[g] = (b, None)
+    with _aerosoles_lock:
+        previo = copy.deepcopy(_aerosoles["zonas"])
+    resultado = {}
+    for g in zonas:
+        b, motivo = nuevos.get(g, (None, "sin procesar"))
+        if b is not None:
+            resultado[g] = copy.deepcopy(b)
+            continue
+        v = previo.get(g)
+        if v and v.get("valid_until") and v.get("status") != "unavailable":
+            # se reutiliza el último bueno TAL CUAL: conserva valid_from,
+            # valid_until y retrieved_at; solo se marca como viejo
+            v = copy.deepcopy(v)
+            v["flags"] = [f for f in v.get("flags", []) if f != "stale"]
+            v["flags"].append("stale")
+            v["status"] = _estado_por_flags(v["flags"])
+            v["stale_reason"] = motivo
+            v["checked_at"] = _iso_utc(ahora)
+            resultado[g] = v
+        else:
+            resultado[g] = _bloque_geos_vacio(motivo, ahora)
+    with _aerosoles_lock:
+        _aerosoles["zonas"].update(resultado)
+    _guarda_aerosoles()
+    seg = time.time() - t0
+    partes = []
+    for g in zonas:
+        b = resultado[g]
+        if b.get("valid_until"):
+            fin = _dt.datetime.strptime(b["valid_until"], "%Y-%m-%dT%H:%M:%SZ")
+            edad = (ahora - _calendar.timegm(fin.timetuple())) / 3600.0
+            partes.append("%s %s hasta %s (hace %.1f h), AOD %.3f, %s/%s h, "
+                          "descargado %s" % (
+                              g, b["status"], b["valid_until"], edad,
+                              b.get("aod_total") or 0.0, b.get("common_hours"),
+                              b.get("window_hours"), b.get("retrieved_at")))
+        else:
+            partes.append("%s %s (%s)" % (g, b["status"], b.get("reason")))
+    log.info("[aerosoles] %d zonas en %d celdas, %.1f s (presupuesto %g s) | %s",
+             len(zonas), len(grupos), seg, AEROSOLES_BUDGET_S,
+             " | ".join(partes))
+    return {"zonas": resultado, "celdas": len(grupos),
+            "segundos": round(seg, 1)}
+
+
+def _bloque_aerosoles_zona(g, ahora=None):
+    """Lo que publica la tarjeta. Solo LEE: no llama a la NASA ni a CAMS."""
+    if not AEROSOLES_ENABLED:
+        return None
+    ahora = time.time() if ahora is None else ahora
+    _carga_aerosoles()
+    with _aerosoles_lock:
+        geos = copy.deepcopy(_aerosoles["zonas"].get(g))
+    if geos is None:
+        geos = _bloque_geos_vacio("todavía no se ha refrescado", ahora)
+        geos.pop("checked_at", None)
+    try:
+        lat, lon = _punto_ref(g)
+        polvo = polvo_cams_bloque(lat, lon, ahora)
+    except Exception as e:
+        polvo = {"model": "CAMS via Open-Meteo", "quantity": "dust",
+                 "status": "unavailable", "reason": str(e)}
+    return {"geos_cf_aod": geos, "cams_dust_surface": polvo}
+
+
+def _programa_aerosoles(sch):
+    """Tarea de los aerosoles: a su minuto, sin solapes y sin acumular."""
+    if not (AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED):
+        return "apagados"
+    from apscheduler.triggers.cron import CronTrigger
+    try:
+        disparo = CronTrigger(minute=AEROSOLES_MINUTE, timezone=sch.timezone)
+    except ValueError as e:
+        log.error("AEROSOLES_MINUTE=%r no vale (%s): aerosoles apagados",
+                  AEROSOLES_MINUTE, e)
+        return "apagados (AEROSOLES_MINUTE no vale)"
+    sch.add_job(refresca_aerosoles, disparo, id="aerosoles",
+                max_instances=1, coalesce=True, misfire_grace_time=600)
+    return "minuto %s" % AEROSOLES_MINUTE
+
+
 def publish_site():
     """Recopila estado actual + histórico de la BD analysis y publica a Pages."""
     try:
@@ -4428,6 +4777,14 @@ def publish_site():
                     z["rosas"] = ro
             except Exception as e:
                 log.warning("rosas no disponibles para %s: %s", g, e)
+            # aerosoles: contexto de modelo, del último refresco guardado
+            try:
+                aer = _bloque_aerosoles_zona(g)
+                if aer:
+                    z["aerosoles"] = aer
+            except Exception as e:
+                log.warning("aerosoles no disponibles para %s: %s", g, e)
+        _zonas_publicadas[:] = [z["geo3"] for z in zones if z.get("geo3")]
         with _fase("json"):
             publisher.export_json(zones, points,
                                   meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
@@ -5014,6 +5371,44 @@ def eea_debug(geo3=None):
         out["cotejo_error"] = str(e)
     return jsonify(out)
 
+@app.route("/aerosoles-debug")
+@app.route("/aerosoles-debug/<geo3>")
+def aerosoles_debug(geo3=None):
+    """
+    Lo que publicaría la tarjeta de aerosoles de cada zona, dónde se guarda
+    y qué ha devuelto CAMS para el polvo en cada punto. Con ?refrescar=1
+    lanza el refresco de la NASA ahora (puede tardar AEROSOLES_BUDGET_S);
+    si ya hay uno en marcha, no lanza otro.
+    """
+    refresco = None
+    if request.args.get("refrescar"):
+        r = refresca_aerosoles(zonas=[geo3] if geo3 else None)
+        refresco = {k: v for k, v in r.items() if k != "zonas"}
+    _carga_aerosoles()
+    with _aerosoles_lock:
+        guardadas = sorted(_aerosoles["zonas"])
+    zonas = [geo3] if geo3 else sorted(set(guardadas) | set(_zonas_publicadas))
+    ruta = _ruta_aerosoles()
+    out = {"enabled": AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED,
+           "minuto": AEROSOLES_MINUTE, "presupuesto_s": AEROSOLES_BUDGET_S,
+           "cache_dir": geoscf.GEOSCF_CACHE_DIR,
+           "cache_dir_efectiva": os.path.dirname(ruta), "fichero": ruta,
+           "fichero_existe": os.path.exists(ruta),
+           "zonas_publicadas": list(_zonas_publicadas),
+           "zonas": {g: _bloque_aerosoles_zona(g) for g in zonas},
+           "cams_polvo_puntos": {
+               "%s,%s" % k: {"presente": e["presente"], "unidad": e["unidad"],
+                             "horas": len(e["serie"]), "nulos": e["nulos"],
+                             "ultima_hora": (_iso_utc(max(e["serie"]))
+                                             if e["serie"] else None),
+                             "recibido": _iso_utc(e["recibido"])}
+               for k, e in sorted(_cams_polvo.items())},
+           "cams_polvo_rechazado": _CAMS_POLVO["rechazado"]}
+    if refresco is not None:
+        out["refresco"] = refresco
+    return jsonify(out)
+
+
 @app.route("/geoscf-debug")
 @app.route("/geoscf-debug/<geo3>")
 def geoscf_debug(geo3=None):
@@ -5026,7 +5421,9 @@ def geoscf_debug(geo3=None):
     SOLO LECTURA: no toca el analisis ni el historico. GEOS-CF se valido
     con este endpoint el 24-nov-2026 y se descarto como referencia
     (docs/VALIDACION.md, caso 11). Por defecto 7 dias: GEOS-CF llega con
-    ~36 h de retraso y el cotejo pide al menos 24 horas comunes.
+    retraso (el flujo de análisis; geoscf.py habla de un día, y
+    retraso_h lo mide en cada llamada) y el cotejo pide al menos 24 horas
+    comunes.
     """
     geo3 = geo3 or _primera_zona_activa()
     hours = int(request.args.get("hours", 168))
@@ -5780,19 +6177,23 @@ if __name__ == "__main__":
     from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
     sch = BackgroundScheduler()
     programa = _programa_ciclos(sch)
+    programa_aer = _programa_aerosoles(sch)
     sch.add_job(daily_summary, "cron", hour=DAILY_SUMMARY_HOUR, minute=0)
 
     def _ciclo_omitido(ev):
         # el ciclo anterior seguía en marcha (max_instances=1) o no se pudo
-        # lanzar a su hora: si pasa, el ciclo dura más que el hueco entre dos
-        _ciclos_omitidos["n"] += 1
-        log.warning("[métricas] ejecución omitida de %s (%d desde el arranque)",
-                    ev.job_id, _ciclos_omitidos["n"])
+        # lanzar a su hora: si pasa, el ciclo dura más que el hueco entre dos.
+        # Solo cuentan los ciclos; la de aerosoles o el resumen se avisan.
+        if str(ev.job_id).startswith("ciclo"):
+            _ciclos_omitidos["n"] += 1
+        log.warning("[métricas] ejecución omitida de %s (%d ciclos desde el "
+                    "arranque)", ev.job_id, _ciclos_omitidos["n"])
     sch.add_listener(_ciclo_omitido, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
     sch.start()
     log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo: %s | "
+             "aerosoles: %s | "
              "tiers=%d/%d/%dh | historico=%s | telegram=%s | resumen=%02d:00",
-             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, programa,
+             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, programa, programa_aer,
              TIER1_HOURS, TIER2_HOURS, TIER3_HOURS, ANALYSIS_DB,
              "on" if (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID) else "off",
              DAILY_SUMMARY_HOUR)

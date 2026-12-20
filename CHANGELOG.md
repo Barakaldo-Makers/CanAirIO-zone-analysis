@@ -3,6 +3,107 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.10.1] — 2026-12-20
+
+### Corregido
+- **Aerosoles: `stale` solo cuando falta lo nuevo.**
+  - **Qué pasó:** en el primer refresco en producción, `d2g` (Bogotá) salió
+    `stale` («presupuesto de 75 s agotado») con 24 de 24 horas comunes y el
+    mismo «hasta» que las demás zonas. Pasó porque la caché empezaba vacía y
+    la NASA tardó unos 10 s por petición.
+  - **Por qué no lo era:** el llenado va de lo más nuevo a lo más antiguo, así
+    que lo que había faltado eran las horas viejas de las 48 pedidas, y el
+    dato estaba al día.
+  - **Ahora:** un llenado a medias solo es `stale` si el resumen no llega a la
+    última hora que la NASA tiene en XGC (`newer_until`). Si llega, queda una
+    nota (`fill_note`) y el estado no cambia.
+- **`retrieved_at` es la hora de descarga de cada celda.** Antes era la hora
+  de inicio de la tarea, y una ejecución dura hasta 4 minutos.
+
+### Medido en producción (20-dic, primer refresco)
+- 4 zonas en 4 celdas, 145,9 s de 240, con 14 peticiones a la NASA.
+- **Retraso del análisis:** el «hasta» era el 19-dic a las 09:00 UTC, 26,7 h
+  antes.
+- **AOD total:** Cali 0,18, Berlín 0,20, Bogotá 0,08 y Barakaldo 0,09, este
+  último `low_signal`.
+- **Polvo CAMS:** 0,0 µg/m³ en las cuatro zonas.
+
+## [1.10.0] — 2026-12-20
+
+Aerosoles en la tarjeta de zona, según el brief
+`BRIEF_AEROSOLES_GEosCF_CAMS.md` del 20-dic. Es **contexto de modelo**,
+separado de todo lo demás: no entra en el AQI, en las lecturas de CanAirIO, en
+la referencia oficial, en los factores, en la confianza ni en las alertas, y no
+se presenta como medida local ni como diagnóstico.
+
+### Añadido
+- **Reparto del AOD a 550 nm por componente** según NASA GEOS-CF, con el flujo
+  de análisis: sulfato-nitrato-amonio (SNA), orgánico, sal marina, polvo y
+  carbono negro. Lo calcula `geoscf.resumen_aod()`:
+  - **Ventana:** 24 h que acaban en la última hora con los cinco
+    componentes. No acaba «ahora», porque el análisis llega con retraso.
+  - **Medias:** sobre las horas comunes, para que el reparto no mezcle
+    ventanas distintas. Se publica la cobertura de cada componente,
+    `aod_total` y las fracciones (0..1).
+  - **Estados:** `ok`, `partial` (menos de 18 h comunes), `low_signal` (AOD
+    < 0,1: «reparto poco concluyente», nunca «aire limpio»), `stale` y
+    `unavailable`.
+- **Tarea aparte a las :20** (`AEROSOLES_MINUTE`), `refresca_aerosoles()`:
+  - nunca dos a la vez (`max_instances=1`, `coalesce` y un cerrojo propio);
+  - 240 s para toda la ejecución (`AEROSOLES_BUDGET_S`);
+  - una consulta por celda GEOS-CF: las zonas de la misma celda la comparten;
+  - si la NASA falla, reutiliza el último resultado bueno con **sus** fechas
+    (`valid_from`, `valid_until`, `retrieved_at`) y lo marca `stale`; si no
+    había ninguno, `unavailable` con el motivo;
+  - guarda en `GEOSCF_CACHE_DIR/aerosoles.json` con escritura atómica, así que
+    el resultado sobrevive a un reinicio.
+- **Quién llama a la NASA:** solo esa tarea. El ciclo y la publicación leen el
+  último resultado.
+- **Polvo cerca del suelo según CAMS** (`dust` de Open-Meteo, a 10 m):
+  - llega en la misma petición que la referencia CAMS, pero se guarda aparte
+    y no entra en la comparación;
+  - se publica la última hora modelada que no es futura, con su `valid_at`;
+  - nulo o ausente = `unavailable`, nunca 0;
+  - si Open-Meteo rechazara la variable, se repite sin ella y la referencia
+    CAMS no se ve afectada.
+  - Comprobado el 20-dic con `sonda-polvo-cams.sh` desde el servidor:
+    - en Albacete, Cali y Calgary, `dust` llega con 72 h y 0 nulos, en μg/m³;
+    - `auto` usa `cams_europe` en Albacete y `cams_global` en Cali y
+      Calgary, donde `cams_europe` contesta HTTP 400;
+    - fuera de Europa el polvo es del modelo global, más grueso;
+    - `cams_europe` no da AOD (72 nulos), pero `auto` lo completa con el
+      global.
+- **`state.json` → `zones[].aerosoles`**, con dos bloques:
+  `{geos_cf_aod, cams_dust_surface}`. El esquema está en
+  [`docs/ARQUITECTURA.md`](docs/ARQUITECTURA.md).
+- **Web:** un bloque aparte en la tarjeta, con las dos fuentes separadas:
+  - el AOD total y la barra del reparto;
+  - el periodo y su edad, calculada al mostrar;
+  - avisos de `low_signal`, `partial` y `stale`;
+  - el polvo con «hora actual» o «última hora modelada»;
+  - una nota de qué es y qué no es.
+- **`/aerosoles-debug[/<zona>]`:** qué se publicaría, dónde se guarda y qué
+  devolvió CAMS para el polvo. Con `?refrescar=1` refresca en el momento.
+- **`scripts/sonda-polvo-cams.sh`:** comprueba con peticiones reales, para
+  Albacete, Cali y Calgary y para cada dominio (`auto`, `cams_europe`,
+  `cams_global`), si llega el polvo, su unidad, las horas, los nulos y qué
+  dominio usa `auto`.
+- **Pruebas:** `test_aerosoles.py` (46), más D4b en `test_escrituras`
+  (publicar lleva el bloque y no llama a la NASA).
+
+### Cambiado
+- **Caché de GEOS-CF en un volumen:** `./cache/geoscf:/cache/geoscf` con
+  `GEOSCF_CACHE_DIR=/cache/geoscf`. Antes estaba en `/tmp/geoscf-cache` y se
+  perdía al recrear el contenedor. Si la carpeta no se puede escribir, vuelve
+  a `/tmp` y lo avisa en el log, como la caché de la EEA.
+- **«Ciclos omitidos» solo cuenta ciclos.** Una ejecución omitida de la tarea
+  de aerosoles o del resumen diario se avisa en el log, pero no suma.
+
+### Corregido
+- **Retraso de GEOS-CF:** el comentario de `/geoscf-debug` fijaba ~36 h,
+  mientras `geoscf.py` hablaba de un día. Ya no se da ninguna cifra: la edad
+  se mide en cada dato (`retraso_h`, `valid_until`).
+
 ## [1.9.1] — 2026-12-20
 
 ### Cambiado

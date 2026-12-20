@@ -225,6 +225,7 @@ igual, pero sus escrituras pasan por `_persistir()`:
 /eea-debug[/<geo3>]              referencia EEA y cotejo cabina a cabina
 /lag-scan[/<geo3>]               qué fuente tiene la hora buena (sensores como árbitro)
 /geoscf-debug[/<geo3>]           GEOS-CF (NASA) contra cabinas y contra CAMS en el mismo punto
+/aerosoles-debug[/<geo3>]        bloque de aerosoles publicado, caché y polvo CAMS (?refrescar=1)
 /punto-debug[/<geo3>]            CAMS/meteo/viento en el centro de celda vs en los sensores
 
 > Las estadísticas por métrica se publican como **`statistics`**, no `metrics`
@@ -340,6 +341,74 @@ ventanas {"7d": {...}, "30d": {...}}, cada una con
 - Colores del ICA: los del MITECO (azul 56,162,206 · verde 50,161,94 ·
   amarillo 241,229,73 · rojo 200,52,65 · granate 110,22,29 · morado
   162,91,164). Beaufort: azules secuenciales.
+
+### Aerosoles: contexto de modelo (1.10.0)
+
+`state.json` → `zones[].aerosoles`, opcional. Si no está, la web no pinta
+nada.
+
+- **Fuera del análisis.** No entra en el AQI, en las lecturas, en la
+  referencia oficial, en los factores, en la confianza ni en las alertas.
+- **Quién llama a la NASA.** Solo la tarea `refresca_aerosoles()`, que corre a
+  las :20 (`AEROSOLES_MINUTE`).
+  - Nunca hay dos a la vez: `max_instances=1`, `coalesce` y un cerrojo propio.
+  - Tiene 240 s para toda la ejecución (`AEROSOLES_BUDGET_S`).
+  - Hace una consulta por celda de 0,25°: las zonas que caen en la misma
+    celda la comparten.
+  - Guarda el resultado en `GEOSCF_CACHE_DIR/aerosoles.json` con escritura
+    atómica. En producción esa carpeta es el volumen `./cache/geoscf`; si no
+    se puede escribir, usa `/tmp` y avisa en el log.
+- **Quién lee.** El ciclo y la publicación solo leen ese fichero.
+
+```
+geos_cf_aod {model "NASA GEOS-CF v2", stream "ana", quantity "AOD550", unit "1",
+             window_hours 24, valid_from, valid_until, retrieved_at, checked_at,
+             aod_total, aod {sna, organic, sea_salt, dust, black_carbon},
+             fractions {…} (0..1, suman 1), dominant, common_hours,
+             min_common_hours 18, coverage {…}, signal_threshold 0.1,
+             cell {lat, lon, dist_km}, flags [...], status, [stale_reason | reason]}
+cams_dust_surface {model "CAMS via Open-Meteo", quantity "dust",
+                   level "near surface (10 m)", unit, status, value, valid_at,
+                   retrieved_at, [reason]}
+```
+
+**Cómo se calcula `geos_cf_aod`:**
+- **Ventana:** 24 h que acaban en la última hora con los cinco componentes.
+  No acaba «ahora»: el flujo de análisis llega con retraso, y la edad sale de
+  `valid_until`, que es el fin de la última media horaria de la colección
+  XGC.
+- **Medias:** sobre las horas comunes, las mismas para los cinco
+  componentes.
+- **Estados, por precedencia:**
+  - `unavailable`: no hay horas comunes;
+  - `stale`: es el último resultado bueno, reutilizado con sus fechas, o el
+    llenado quedó a medias;
+  - `partial`: menos de 18 horas comunes;
+  - `low_signal`: AOD total por debajo de 0,1. El reparto es poco
+    concluyente, que no es lo mismo que «aire limpio».
+- `flags` lleva todos los que aplican.
+
+**`cams_dust_surface`:**
+- `dust` llega en la misma petición que la referencia CAMS (`fetch_reference`),
+  pero se guarda aparte: el dict de referencia lo recorren la comparación y
+  el cotejo, y el polvo no es una métrica de los sensores.
+- Se publica la última hora con dato que no sea futura. `stale` si tiene más
+  de 6 h.
+- Nulo o ausente = `unavailable`, nunca 0. Si Open-Meteo rechazara la
+  variable, se repite la petición sin ella y la referencia CAMS sigue.
+- Cobertura, comprobada el 20-dic con `scripts/sonda-polvo-cams.sh`: hay
+  polvo en las tres ciudades de prueba.
+  - Con `domains=auto`, Albacete sale de CAMS Europa (0,1°) y Cali y Calgary
+    del CAMS global (0,4°, ~45 km), porque `cams_europe` devuelve HTTP 400
+    fuera de su dominio.
+  - El AOD de CAMS Europa viene nulo; `auto` lo toma del global.
+
+**En la web:**
+- Las dos fuentes van por separado. La edad se calcula al mostrar.
+- El reparto se dibuja en una barra fina con colores categóricos en orden
+  fijo, nunca los del AQI ni los del ICA.
+- La etiqueta es «hora actual» solo si la hora de validez es la actual; si
+  no, «última hora modelada».
 
 ---
 

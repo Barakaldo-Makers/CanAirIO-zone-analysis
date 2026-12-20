@@ -346,6 +346,12 @@ import copy  # noqa: E402
 
 LLAMADAS = []
 _zs_real = app.zone_statistics
+# aerosoles: publicar solo LEE el último refresco; la NASA, nunca
+NASA = []
+app.geoscf.fetch_components = lambda *a, **k: NASA.append(a) or {}
+app.geoscf.eje = lambda *a, **k: NASA.append(a) or {}
+app._aerosoles["zonas"].clear()
+app._aerosoles["cargado"] = True
 
 
 def zs_contado(geo3, hours, mac=None):
@@ -381,6 +387,12 @@ check("D4 /publish a mano no tiene ciclo: la calcula, y sale lo mismo",
       [x for x in LLAMADAS if x[1] is None] == [("ezt", None, 48)]
       and z_manual == z_ciclo and any(v for v in z_ciclo.values()),
       f"{LLAMADAS} {z_ciclo} {z_manual}")
+aer = SALIDA["zones"][0].get("aerosoles") or {}
+check("D4b la zona publicada lleva el bloque de aerosoles (GEOS-CF y CAMS), "
+      "aunque aún no haya datos",
+      aer.get("geos_cf_aod", {}).get("status") == "unavailable"
+      and aer.get("cams_dust_surface", {}).get("status") == "unavailable"
+      and NASA == [], (aer, NASA))
 LLAMADAS.clear()
 app.all_zones_tiered = lambda: [{"geo3": "u33", "tier": 1, "age_h": 0.1}]
 app.scheduled_analysis()

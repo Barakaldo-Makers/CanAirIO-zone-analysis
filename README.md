@@ -154,6 +154,7 @@ For real stations outside a supported local network, get a free
 | `GET /eea-debug[/<geo3>]` | EEA reference: stations, download trace, station-by-station check against the local network |
 | `GET /lag-scan[/<geo3>]` | which reference has the right hour: sensors vs each source shifted −3..+3 h, with day-block bootstrap |
 | `GET /geoscf-debug[/<geo3>]` | NASA GEOS-CF v2 as a second model: series, AOD by component, check against official stations and against CAMS at the same point (read-only) |
+| `GET /aerosoles-debug[/<geo3>][?refrescar=1]` | the zone card's aerosol block: NASA GEOS-CF AOD by component (model context, not readings), where it is cached, and what CAMS returned for near-surface dust |
 | `GET /punto-debug[/<geo3>]` | cost of fetching CAMS, weather and wind at the geo3 cell centre instead of at the sensors: vs official stations, confidence labels, wind and pollution rose (read-only) |
 | `GET /acustica[/<geo3>]` | long-term noise indicators vs RD 1367/2007 and WHO 2018 |
 | `GET /narrativa/<geo3>` | plain-language summary through a remote API (off by default) |

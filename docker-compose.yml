@@ -67,6 +67,10 @@ services:
       # Si no existe, Docker la crea como root, ai-bridge no puede escribir
       # y vuelve a /tmp con un aviso en el log.
       - ./cache/eea:/cache/eea
+      # Caché de GEOS-CF (NASA) y último reparto de aerosoles publicado,
+      # por el mismo motivo. Créala antes, con tu usuario:
+      #   mkdir -p cache/geoscf
+      - ./cache/geoscf:/cache/geoscf
     environment:
       # ── InfluxDB ──────────────────────────────────────────────────
       - INFLUXDB_HOST=influxdb
@@ -105,6 +109,11 @@ services:
       - REF_POINT_GRID_DEG=0.05
       - GEOSCF_ENABLED=1             # NASA GEOS-CF: segundo modelo (solo lectura)
       - GEOSCF_HOUR_OFFSET=0
+      - GEOSCF_CACHE_DIR=/cache/geoscf
+      # Aerosoles en la tarjeta (contexto de modelo, fuera del análisis):
+      # tarea aparte a las :20, 240 s como mucho por ejecución
+      - AEROSOLES_MINUTE=20
+      - AEROSOLES_BUDGET_S=240
       - ALERT_HYSTERESIS=0.10
 
       # ── Detección de congelados (db, tmp, hum) ────────────────────
