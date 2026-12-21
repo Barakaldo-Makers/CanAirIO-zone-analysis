@@ -77,6 +77,14 @@ OPENAQ_LOC_GRID = int(os.getenv("OPENAQ_LOC_GRID", "2"))
 OPENAQ_CACHE_TTL = int(os.getenv("OPENAQ_CACHE_TTL", "3600"))
 # Pausa mínima entre peticiones, para no chocar con el límite de la API.
 OPENAQ_MIN_INTERVAL = float(os.getenv("OPENAQ_MIN_INTERVAL", "0.25"))
+# Estaciones cuya última lectura es más antigua que esto no se usan: OpenAQ
+# conserva estaciones que dejaron de informar hace años (en Berlín, DEBE064
+# desde 2021 y DEBE063 desde 2023) y cada una costaba peticiones y huecos de
+# OPENAQ_MAX_LOCATIONS. Sin fecha conocida, se conserva.
+OPENAQ_MAX_AGE_H = float(os.getenv("OPENAQ_MAX_AGE_H", "168"))
+# Ante un 429 se espera lo que digan las cabeceras (Retry-After o
+# x-ratelimit-reset) y se reintenta UNA vez, si la espera no pasa de esto.
+OPENAQ_RETRY_MAX_S = float(os.getenv("OPENAQ_RETRY_MAX_S", "30"))
 # Descarta horas con poca cobertura real dentro del promedio horario.
 OPENAQ_MIN_COVERAGE = float(os.getenv("OPENAQ_MIN_COVERAGE", "50"))
 
@@ -115,7 +123,26 @@ def _headers():
     return {"X-API-Key": OPENAQ_API_KEY, "Accept": "application/json"}
 
 
-def _get(path, params=None):
+def _espera_429(headers, now=None):
+    """Segundos a esperar según la respuesta 429, o None si no lo dice.
+    OpenAQ documenta x-ratelimit-reset como «timestamp», pero su ejemplo es
+    un número de segundos (60): se aceptan las dos cosas. Retry-After, si
+    viene, manda."""
+    now = time.time() if now is None else now
+    for nombre in ("Retry-After", "x-ratelimit-reset"):
+        v = (headers or {}).get(nombre)
+        if v is None:
+            continue
+        try:
+            n = float(str(v).strip())
+        except ValueError:
+            continue
+        espera = n - now if n > 1e9 else n
+        return max(0.0, espera) + 1.0
+    return None
+
+
+def _get(path, params=None, _reintento=True):
     """GET con throttling y errores legibles."""
     wait = OPENAQ_MIN_INTERVAL - (time.time() - _last_call[0])
     if wait > 0:
@@ -132,7 +159,15 @@ def _get(path, params=None):
     if r.status_code == 401:
         raise OpenAQError("401: API key invalida o ausente")
     if r.status_code == 429:
-        raise OpenAQError("429: limite de peticiones alcanzado")
+        espera = _espera_429(getattr(r, "headers", None))
+        if _reintento and espera is not None and espera <= OPENAQ_RETRY_MAX_S:
+            log.info("OpenAQ 429 en %s: espero %.0f s y reintento una vez",
+                     path, espera)
+            time.sleep(espera)
+            return _get(path, params, _reintento=False)
+        raise OpenAQError("429: limite de peticiones alcanzado"
+                          + (f" (reinicio en {espera:.0f} s)"
+                             if espera is not None else ""))
     if r.status_code == 422:
         raise OpenAQError(f"422: parametros invalidos ({r.text[:200]})")
     try:
@@ -261,7 +296,12 @@ def find_locations(lat, lon, radius_km=None, force=False):
 
     data = _get("/locations", params)
     out = []
+    viejas = []
     for loc in data.get("results") or []:
+        edad_h = _edad_horas(loc.get("datetimeLast"), now)
+        if edad_h is not None and edad_h > OPENAQ_MAX_AGE_H:
+            viejas.append(f"{loc.get('name')} ({edad_h / 24:.0f} d)")
+            continue
         sensors = []
         for s in loc.get("sensors") or []:
             p = (s.get("parameter") or {})
@@ -282,9 +322,27 @@ def find_locations(lat, lon, radius_km=None, force=False):
         })
     out = out[:OPENAQ_MAX_LOCATIONS]
     _loc_cache[key] = (now, out)
-    log.info("OpenAQ: %d estaciones en %d km de %.4f,%.4f",
-             len(out), radius_m // 1000, lat, lon)
+    log.info("OpenAQ: %d estaciones en %d km de %.4f,%.4f%s",
+             len(out), radius_m // 1000, lat, lon,
+             f"; sin datos hace más de {OPENAQ_MAX_AGE_H:.0f} h, fuera: "
+             + ", ".join(viejas) if viejas else "")
     return out
+
+
+def _edad_horas(dt_last, now=None):
+    """Horas desde datetimeLast ({'utc': '...Z', 'local': ...} o texto), o
+    None si no viene o no se entiende."""
+    now = time.time() if now is None else now
+    v = dt_last.get("utc") if isinstance(dt_last, dict) else dt_last
+    if not v:
+        return None
+    try:
+        t = _dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        return None
+    return (now - t.timestamp()) / 3600.0
 
 
 def fetch_sensor_hours(sensor_id, hours=48, metric=None, units=None,

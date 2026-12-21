@@ -75,6 +75,10 @@ EEA_USER_AGENT = os.getenv(
     "CanAirIO-zone-analysis/1.5 (+https://github.com/Barakaldo-Makers)")
 EEA_CACHE_DIR = os.getenv("EEA_CACHE_DIR", "/tmp/eea-cache")
 EEA_METADATA_TTL = int(os.getenv("EEA_METADATA_TTL", str(7 * 86400)))
+# Si la descarga de metadatos falla, no se reintenta hasta pasado este tiempo
+# (antes se reintentaba en cada llamada). Mientras, se usa la copia que haya
+# en disco aunque haya caducado: las estaciones casi nunca se mueven.
+EEA_METADATA_RETRY = int(os.getenv("EEA_METADATA_RETRY", "3600"))
 EEA_DATA_TTL = int(os.getenv("EEA_DATA_TTL", "1500"))
 EEA_RADIUS_KM = float(os.getenv("EEA_RADIUS_KM", "25"))
 EEA_MAX_STATIONS = int(os.getenv("EEA_MAX_STATIONS", "12"))
@@ -134,7 +138,8 @@ for _m, (_nota, _cod) in MET_A_EEA.items():
 # Canarias, Azores e Islandia). Fuera de ella no se baja ni un byte.
 _BBOX = {"lat_min": 25.0, "lat_max": 72.5, "lon_min": -32.0, "lon_max": 45.0}
 
-_meta_cache = {"t": 0.0, "spos": None}
+_meta_cache = {"t": 0.0, "spos": None, "fallo": 0.0, "error": None}
+_dir_cache_efectivo = [None]
 _data_cache = {}
 
 
@@ -221,9 +226,37 @@ def _spo_norm(spo):
     return s
 
 
+def _dir_cache():
+    """
+    EEA_CACHE_DIR si se puede escribir en ella. Si no (p. ej. la carpeta del
+    volumen no existe en el host y Docker la creó como root), /tmp/eea-cache
+    con un aviso: funciona, pero se pierde cada vez que se recrea el
+    contenedor, y con ella la lista de estaciones.
+    """
+    if _dir_cache_efectivo[0]:
+        return _dir_cache_efectivo[0]
+    error = None
+    for d in dict.fromkeys((EEA_CACHE_DIR, "/tmp/eea-cache")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            prueba = os.path.join(d, ".escribible")
+            with open(prueba, "w") as f:
+                f.write("ok")
+            os.remove(prueba)
+        except OSError as e:
+            error = e
+            continue
+        if d != EEA_CACHE_DIR:
+            log.warning("EEA: no puedo escribir en %s (%s); caché en %s, que "
+                        "se pierde al recrear el contenedor", EEA_CACHE_DIR,
+                        error, d)
+        _dir_cache_efectivo[0] = d
+        return d
+    raise OSError(f"EEA: ninguna carpeta de caché escribible ({error})")
+
+
 def _cache_file(nombre):
-    os.makedirs(EEA_CACHE_DIR, exist_ok=True)
-    return os.path.join(EEA_CACHE_DIR, nombre)
+    return os.path.join(_dir_cache(), nombre)
 
 
 def fetch_station_index(force=False):
@@ -251,6 +284,49 @@ def fetch_station_index(force=False):
             _meta_cache.update(t=now, spos=spos)
             return spos
 
+    # Sin copia fresca. Si el último intento falló hace poco, no se vuelve a
+    # llamar al AQViewer: se usa la copia caducada o se falla sin red.
+    if not force and now - _meta_cache["fallo"] < EEA_METADATA_RETRY:
+        viejo = _copia_caducada(compacto, now, _meta_cache["error"])
+        if viejo:
+            return viejo
+        raise RuntimeError(
+            "metadatos EEA no disponibles (último intento hace %d min: %s)"
+            % ((now - _meta_cache["fallo"]) // 60, _meta_cache["error"]))
+    try:
+        spos = _descarga_metadatos(compacto)
+    except Exception as e:
+        _meta_cache.update(fallo=now, error=f"{type(e).__name__}: {e}"[:300])
+        viejo = _copia_caducada(compacto, now, _meta_cache["error"])
+        if viejo:
+            return viejo
+        raise
+    _meta_cache.update(t=now, spos=spos, fallo=0.0, error=None)
+    log.info("EEA: índice con %d sampling points de %d métricas",
+             len(spos), len({s['metrica'] for s in spos}))
+    return spos
+
+
+def _copia_caducada(compacto, now, motivo):
+    """La lista compacta en disco, aunque haya caducado, o None. Se deja en
+    memoria como válida durante EEA_METADATA_RETRY: hasta entonces no se
+    vuelve a intentar la descarga."""
+    if not os.path.exists(compacto):
+        return None
+    spos = _lee_compacto(compacto)
+    if not spos:
+        return None
+    dias = (now - os.path.getmtime(compacto)) / 86400
+    log.warning("EEA: metadatos no disponibles (%s); uso la copia de hace "
+                "%.1f días (%d sampling points)", motivo, dias, len(spos))
+    _meta_cache.update(t=now - EEA_METADATA_TTL + EEA_METADATA_RETRY,
+                       spos=spos)
+    return spos
+
+
+def _descarga_metadatos(compacto):
+    """Descarga el metadato del AQViewer, lo filtra y escribe la copia
+    compacta en 'compacto'. Devuelve la lista; lanza si algo falla."""
     bruto = _cache_file("metadata_bruto.bin")
     log.info("EEA: descargando metadatos de estaciones (%s)", EEA_METADATA_URL)
     with requests.get(EEA_METADATA_URL, stream=True,
@@ -295,7 +371,20 @@ def fetch_station_index(force=False):
     if not spos:
         raise RuntimeError("metadatos EEA: 0 sampling points tras filtrar; "
                            "¿ha cambiado el formato del CSV?")
-    with open(compacto, "w", newline="", encoding="utf-8") as f:
+    _escribe_compacto(compacto, spos)
+    for tmp in {bruto, csv_path}:     # el crudo ya no hace falta
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return spos
+
+
+def _escribe_compacto(compacto, spos):
+    """Copia compacta de la lista de sampling points. La escribe aparte y la
+    sustituye de golpe: una escritura a medias no deja una copia rota."""
+    tmp = compacto + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["spo", "pais", "eoi", "natcode", "lat", "lon",
                     "metrica", "tipo", "area", "fin_op", "tz"])
@@ -303,15 +392,7 @@ def fetch_station_index(force=False):
             w.writerow([s["spo"], s["pais"], s["eoi"], s.get("natcode", ""),
                         s["lat"], s["lon"], s["metrica"], s["tipo"],
                         s["area"], s.get("fin_op", ""), s.get("tz", "")])
-    for tmp in {bruto, csv_path}:     # el crudo ya no hace falta
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-    _meta_cache.update(t=now, spos=spos)
-    log.info("EEA: índice con %d sampling points de %d métricas",
-             len(spos), len({s['metrica'] for s in spos}))
-    return spos
+    os.replace(tmp, compacto)
 
 
 def _lee_compacto(ruta):

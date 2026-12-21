@@ -3,6 +3,7 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+<<<<<<< HEAD
 ## [1.10.3] — 2026-12-21
 
 Hallazgos de la auditoría externa del 21-dic sobre lo publicado.
@@ -51,6 +52,8 @@ Hallazgos de la auditoría externa del 21-dic sobre lo publicado.
   horas emparejadas.
 - **Pruebas:** `test_auditoria.py` (11).
 
+=======
+>>>>>>> eae67a0775c7320f48edf36276d268c4d38aa4b3
 ## [1.10.2] — 2026-12-20
 
 Lo que encontró la auditoría externa del 20-dic sobre los repositorios

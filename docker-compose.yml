@@ -61,6 +61,16 @@ services:
       # Repo git (o carpeta) donde se escriben los JSON publicados.
       # Define SITE_DIR en .env con la ruta absoluta de tu clon.
       - ${SITE_DIR:-./site}:/site
+      # Caché de la EEA (lista de estaciones): fuera de /tmp para que no se
+      # borre en cada despliegue. Crea la carpeta ANTES, con tu usuario:
+      #   mkdir -p cache/eea
+      # Si no existe, Docker la crea como root, ai-bridge no puede escribir
+      # y vuelve a /tmp con un aviso en el log.
+      - ./cache/eea:/cache/eea
+      # Caché de GEOS-CF (NASA) y último reparto de aerosoles publicado,
+      # por el mismo motivo. Créala antes, con tu usuario:
+      #   mkdir -p cache/geoscf
+      - ./cache/geoscf:/cache/geoscf
     environment:
       # ── InfluxDB ──────────────────────────────────────────────────
       - INFLUXDB_HOST=influxdb
@@ -74,6 +84,9 @@ services:
       - ANALYSIS_MODE=rules
 
       # ── Ciclo de análisis ─────────────────────────────────────────
+      # A minutos fijos (cron): 5 min después de que canairio-sync importe
+      # (:00 y :30). Vacío = cada ANALYSIS_INTERVAL s desde el arranque.
+      - ANALYSIS_MINUTES=${ANALYSIS_MINUTES:-5,35}
       - ANALYSIS_INTERVAL=${ANALYSIS_INTERVAL}
       - DEFAULT_HOURS=48
 
@@ -90,10 +103,21 @@ services:
       # ── Alertas: persistencia e histéresis ────────────────────────
       - ALERT_PERSIST_H=2
       - EEA_HOUR_OFFSET=-1
+      - EEA_CACHE_DIR=/cache/eea
+      - EEA_METADATA_RETRY=3600      # 1 h entre intentos si el AQViewer falla
       - REF_POINT_MODE=sensores      # CAMS/meteo/viento en los sensores (celda = antes)
       - REF_POINT_GRID_DEG=0.05
       - GEOSCF_ENABLED=1             # NASA GEOS-CF: segundo modelo (solo lectura)
       - GEOSCF_HOUR_OFFSET=0
+      - GEOSCF_CACHE_DIR=/cache/geoscf
+      # Aerosoles en la tarjeta (contexto de modelo, fuera del análisis):
+      # tarea aparte a las :20, 240 s como mucho por ejecución
+      - AEROSOLES_MINUTE=20
+      - AEROSOLES_BUDGET_S=240
+      # Token para las acciones caras o que publican o avisan (/run-cycle,
+      # /publish, /telegram/test, /summary/daily, /aerosoles-debug?refrescar=1):
+      # cabecera X-Admin-Token. El valor va en .env, nunca aquí.
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - ALERT_HYSTERESIS=0.10
 
       # ── Detección de congelados (db, tmp, hum) ────────────────────

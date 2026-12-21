@@ -70,6 +70,11 @@ EUSKADI_MAX_STATIONS = int(os.getenv("EUSKADI_MAX_STATIONS", "12"))
 EUSKADI_MAX_FETCH = int(os.getenv("EUSKADI_MAX_FETCH", "8"))
 # Mínimo de estaciones a promediar aunque ya esté todo cubierto (estabilidad).
 EUSKADI_MIN_STATIONS = int(os.getenv("EUSKADI_MIN_STATIONS", "3"))
+# Una estación cuyo CSV no trae NINGUNA columna de HEADER_TO_SENSOR (Munoa:
+# solo benceno, etilbenceno, ortoxileno, tolueno y meteorología) se aparta
+# este tiempo: no se descarga ni cuenta para EUSKADI_MAX_FETCH. Como
+# _METEO_HINTS, pero mirando el fichero y no el nombre.
+EUSKADI_SIN_METRICAS_TTL = int(os.getenv("EUSKADI_SIN_METRICAS_TTL", "86400"))
 # Métricas que se intenta cubrir antes de dejar de descargar.
 # Las unidades móviles (Zorroza, Elorrieta) suelen ser las únicas con NH3 y O3,
 # y por distancia pura quedaban fuera: por eso se selecciona por COBERTURA.
@@ -114,6 +119,7 @@ HEADER_TO_SENSOR = {
 }
 
 _cache = {}          # slug -> (ts, series)
+_sin_metricas = {}   # slug -> (ts, [columnas]) estaciones sin métricas nuestras
 _index_cache = {}    # "index" -> (ts, [station dicts])
 
 
@@ -383,10 +389,36 @@ def fetch_station(station, fetch_url=None):
         return {}
     series = parse_csv(text)
     if not series:
-        log.warning("Euskadi CSV sin series parseables: %s (len=%d)",
-                    url, len(text))
+        cols = _columnas_cabecera(text)
+        if cols is not None and not any(
+                HEADER_TO_SENSOR.get(_col_key(c)) for c in cols):
+            # no es un hueco: la estación no mide nada que usemos
+            _sin_metricas[slug] = (now, cols)
+            log.info("Euskadi: %s no mide ninguna métrica del proyecto (%s); "
+                     "se aparta %d h", slug,
+                     ", ".join(_col_key(c) for c in cols[2:]) or "-",
+                     EUSKADI_SIN_METRICAS_TTL // 3600)
+        else:
+            log.warning("Euskadi CSV sin series parseables: %s (len=%d)",
+                        url, len(text))
     _cache[slug] = (now, series)
     return series
+
+
+def _columnas_cabecera(text):
+    """Columnas de la cabecera 'Date;…' del CSV, o None si no la hay."""
+    for ln in text.splitlines():
+        if ln.startswith("Date;"):
+            return next(csv.reader([ln], delimiter=";"), None)
+    return None
+
+
+def _apartada(st, now=None):
+    """True si la estación está apartada por no medir nada nuestro."""
+    slug = st.get("slug") if isinstance(st, dict) else None
+    hit = _sin_metricas.get(slug) if slug else None
+    now = time.time() if now is None else now
+    return bool(hit and now - hit[0] < EUSKADI_SIN_METRICAS_TTL)
 
 
 # ──────────────────── serie oficial combinada ────────────────────
@@ -450,8 +482,12 @@ def fetch_official_series(hours=48, fetch_url=None, lat=None, lon=None,
                          EUSKADI_MAX_FETCH, ",".join(faltan) or "-")
                 break
 
+        if not forced and _apartada(st):
+            continue                       # no mide nada nuestro: sin gastar hueco
         label = st["name"] if isinstance(st, dict) else st
         s = fetch_station(st, fetch_url=fetch_url)
+        if not forced and not s and _apartada(st):
+            continue                       # acaba de descubrirse: tampoco cuenta
         fetched += 1
         for key, pts in s.items():
             contributed = False

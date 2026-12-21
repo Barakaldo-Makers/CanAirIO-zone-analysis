@@ -81,7 +81,7 @@ class Cli:
 
 app.influx_client = Cli
 app.analysis_db_client = Cli
-app._load_ref_history = lambda dias: {}
+app._load_ref_history = lambda dias, diag=None: {}
 app._sensor_names = lambda: {}
 app.zone_sensors = lambda g: [{"mac": k, "points": 10} for k in ZONA]
 app.analyze_zone_full = lambda g, h, mac=None, skip_weather=False: {
