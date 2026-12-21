@@ -238,8 +238,12 @@ igual, pero sus escrituras pasan por `_persistir()`:
 
 (*) Con ADMIN_TOKEN en .env piden la cabecera X-Admin-Token; sin él siguen
     abiertas, como antes de la 1.10.2, y el arranque lo avisa en el log.
+    Desde la 1.10.4 también los diagnósticos que llaman a fuentes externas o
+    leen mucho: /geoscf-debug, /eea-debug, /openaq-debug, /euskadi-debug,
+    /punto-debug, /lag-scan y /official-sources.
     /aerosoles-debug?refrescar=1 exige el token siempre: sin ADMIN_TOKEN está
     desactivado. El puerto 5000 no tiene más autenticación que esta.
+    ?hours= se acota en todas las rutas a [1, API_MAX_HOURS] (720 h).
 ```
 
 ### Métricas de ejecución (1.8.0)

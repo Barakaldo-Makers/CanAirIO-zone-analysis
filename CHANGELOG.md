@@ -3,7 +3,53 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
-<<<<<<< HEAD
+## [1.10.4] — 2026-12-21
+
+Segunda auditoría externa del 21-dic, sobre el motor `7985a05` y el visor
+`18516b7`.
+
+### Cambiado
+- **Diagnósticos que llaman a fuentes externas o leen mucho, con token:**
+  `/geoscf-debug` (NASA), `/eea-debug`, `/openaq-debug` (gasta la cuota de la
+  clave), `/euskadi-debug`, `/punto-debug`, `/lag-scan` y `/official-sources`.
+  - Mismo criterio que `/run-cycle` y `/publish`: si `ADMIN_TOKEN` está
+    definido, piden la cabecera `X-Admin-Token`; si no, siguen abiertos y el
+    arranque lo avisa.
+  - Se hace con el decorador `_protegida()`. Las funciones del token se
+    definen ahora junto a `app = Flask(...)`.
+- **`?hours=` acotado en todas las rutas** a [1, `API_MAX_HOURS`], que por
+  defecto son 720 h (30 días).
+  - Antes, una sola petición podía pedir años de datos a InfluxDB, a la NASA
+    o a OpenAQ.
+  - Un valor que no es un número usa el valor por defecto de la ruta, en vez
+    de dar un error 500.
+
+### Corregido
+- **`CHANGELOG.md` tenía marcadores de conflicto literales** (`<<<<<<<`,
+  `=======`, `>>>>>>>`) que dejó una fusión en `7985a05`. Quitados; el
+  contenido no cambia.
+- **Hashes que no coincidían:** el editor quitaba el salto de línea final, así
+  que el sha256 de un fichero subido no coincidía con el entregado (lo vio la
+  auditoría con `geoscf.py`). Se añade `.editorconfig` (UTF-8, LF y salto de
+  línea final), que respetan VS Code (con la extensión EditorConfig) y la
+  mayoría de editores.
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **La línea de fiabilidad de cada tarjeta da los mismos números que la
+  tabla.** Seguía con rho y n a `null` y el sesgo deducido del factor: la
+  tarjeta de `d29` decía «rho — · sesgo +1 % · n —» y la tabla, «+0,16 ·
+  −5,9 % · 49».
+- **El factor de corrección se muestra con dos decimales.** Antes salía con
+  decimales flotantes.
+- **Un 0 bajo la resolución del sensor se escribe igual en la tarjeta y en la
+  tabla:**
+  - «<1» en PM, que el sensor da en enteros;
+  - «≈0» en gases;
+  - «<0.1» para una media positiva muy pequeña.
+
+### Añadido
+- Pruebas: sección D de `test_auditoria.py`.
+
 ## [1.10.3] — 2026-12-21
 
 Hallazgos de la auditoría externa del 21-dic sobre lo publicado.
@@ -52,8 +98,6 @@ Hallazgos de la auditoría externa del 21-dic sobre lo publicado.
   horas emparejadas.
 - **Pruebas:** `test_auditoria.py` (11).
 
-=======
->>>>>>> eae67a0775c7320f48edf36276d268c4d38aa4b3
 ## [1.10.2] — 2026-12-20
 
 Lo que encontró la auditoría externa del 20-dic sobre los repositorios
@@ -65,8 +109,11 @@ publicados (motor `8e61304`, visor `cf53c38`).
   que `test_aerosoles.py` fallaba con `AttributeError`.
   - El servidor sí tenía la buena: su refresco del 20-dic a las 11:43 UTC
     generó los resúmenes que salen en el log.
-  - Esta entrega vuelve a incluir `geoscf.py` (sha256 `c85c1002…`) y
+  - Esta entrega vuelve a incluir `geoscf.py` y
     `scripts/sonda-polvo-cams.sh`, que tampoco estaba en el repositorio.
+    (La nota citaba el sha256 del fichero entregado, `c85c1002…`; el del
+    repositorio, `fb1354a0…`, difiere solo en el salto de línea final que
+    quitó el editor. Ver 1.10.4.)
 
 ### Cambiado
 - **Acciones caras, que publican o que envían avisos, con token

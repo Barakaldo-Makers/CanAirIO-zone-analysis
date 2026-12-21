@@ -129,6 +129,51 @@ check("C2 publish_site consulta una vez y publica solo lo de cada zona",
       cuerpo.count("_read_metrics_conf(") == 1
       and '"metrics_conf": mc_todas.get(tags.get("geo3")) or {}' in cuerpo)
 
+# ─────────────────────────────────────────────────────────────────────────────
+print("== D. diagnósticos con token y ?hours= acotado (1.10.4) ==")
+# ruta de prueba: se registra antes de la primera petición (Flask lo exige)
+LLAMADAS = []
+
+
+@app._protegida("ruta de prueba")
+def _vista_prueba():
+    LLAMADAS.append(1)
+    return app.jsonify({"ok": True})
+
+
+app.app.add_url_rule("/_prueba_protegida", "_prueba_protegida", _vista_prueba)
+cli = app.app.test_client()
+RUTAS = ["/geoscf-debug/ezt", "/lag-scan/ezt", "/eea-debug/ezt",
+         "/openaq-debug/ezt", "/euskadi-debug/ezt", "/punto-debug/ezt",
+         "/official-sources"]
+CLAVE = "prueba-0987654321"   # de prueba, no es una credencial
+app.ADMIN_TOKEN = CLAVE
+cods = {r: (cli.get(r).status_code,
+            cli.get(r, headers={"X-Admin-Token": "otra"}).status_code)
+        for r in RUTAS}
+check("D1 con ADMIN_TOKEN, los diagnósticos que llaman fuera dan 403 sin "
+      "la cabecera o con una equivocada",
+      all(v == (403, 403) for v in cods.values()), cods)
+r1 = cli.get("/_prueba_protegida")
+r2 = cli.get("/_prueba_protegida", headers={"X-Admin-Token": CLAVE})
+check("D2 con la cabecera correcta, la ruta se ejecuta; sin ella, no",
+      r1.status_code == 403 and r2.status_code == 200 and LLAMADAS == [1],
+      (r1.status_code, r2.status_code, LLAMADAS))
+check("D3 el 403 no enseña el token", CLAVE not in r1.get_data(as_text=True))
+app.ADMIN_TOKEN = ""
+LLAMADAS.clear()
+r = cli.get("/_prueba_protegida")
+check("D4 sin ADMIN_TOKEN, abiertas como antes (y el arranque lo avisa)",
+      r.status_code == 200 and LLAMADAS == [1], r.status_code)
+for q, esperado in (("hours=99999", app.API_MAX_HOURS), ("hours=0", 1),
+                    ("hours=abc", 48), ("", 48), ("hours=72", 72)):
+    with app.app.test_request_context("/x?" + q):
+        h = app._horas_arg(48)
+    check(f"D5 ?{q or '(sin hours)'} -> {esperado}", h == esperado, h)
+fuente = open(app.__file__, encoding="utf-8").read()
+check("D6 ninguna ruta lee ?hours= sin acotar",
+      'int(request.args.get("hours"' not in fuente)
+
 print()
 if FALLOS:
     print(f"{len(FALLOS)} FALLOS: {FALLOS}")

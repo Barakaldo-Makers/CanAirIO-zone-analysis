@@ -48,6 +48,7 @@ import datetime as _dt
 import logging
 import threading
 import contextlib
+import functools
 import hmac
 import collections
 import urllib.parse
@@ -66,6 +67,71 @@ import acustica
 import narrador
 
 app = Flask(__name__)
+
+# ── Acciones que cuestan o publican: token de administración ────────────────
+# El puerto 5000 no tiene autenticación. Las rutas que lanzan trabajo caro o
+# publican (refresco de la NASA, ciclo, publicación) piden la cabecera
+# X-Admin-Token con el valor de ADMIN_TOKEN (en .env, nunca en el repo).
+# - ?refrescar=1 de /aerosoles-debug: cerrado si no hay token (es nuevo).
+# - /run-cycle, /publish, /telegram/test y /summary/daily: si hay token, lo
+#   exigen; si no, siguen abiertos como hasta ahora (se avisa al arrancar)
+#   para no romper el uso actual.
+# - Diagnósticos que llaman a fuentes externas o leen mucho (1.10.4):
+#   /geoscf-debug (NASA), /eea-debug, /openaq-debug (gasta la cuota de la
+#   clave), /euskadi-debug, /punto-debug, /lag-scan y /official-sources.
+#   Mismo criterio: si hay token, lo exigen.
+# Además, ?hours= de cualquier ruta se acota a [1, API_MAX_HOURS] (720 h =
+# 30 días por defecto): una sola petición no puede pedir años de datos.
+# "CHANGE_ME" (el de .env.example) cuenta como no definido.
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+
+def _admin_activo():
+    return bool(ADMIN_TOKEN) and ADMIN_TOKEN != "CHANGE_ME"
+
+
+def _admin_ok():
+    if not _admin_activo():
+        return False
+    dado = request.headers.get("X-Admin-Token", "")
+    return hmac.compare_digest(dado.encode("utf-8"), ADMIN_TOKEN.encode("utf-8"))
+
+
+def _admin_denegado(que):
+    motivo = ("falta la cabecera X-Admin-Token o no coincide"
+              if _admin_activo() else
+              "desactivado: define ADMIN_TOKEN en .env y pásalo en la "
+              "cabecera X-Admin-Token")
+    return jsonify({"error": "%s: %s" % (que, motivo)}), 403
+
+
+
+
+def _protegida(que):
+    """Decorador: si hay ADMIN_TOKEN, la ruta lo exige (X-Admin-Token)."""
+    def deco(f):
+        @functools.wraps(f)
+        def envuelta(*a, **k):
+            if _admin_activo() and not _admin_ok():
+                return _admin_denegado(que)
+            return f(*a, **k)
+        return envuelta
+    return deco
+
+
+API_MAX_HOURS = int(os.getenv("API_MAX_HOURS", "720"))
+
+
+def _horas_arg(defecto):
+    """?hours= acotado a [1, API_MAX_HOURS]; si no es un número, el defecto."""
+    crudo = request.args.get("hours")
+    try:
+        h = int(crudo) if crudo is not None else int(defecto)
+    except (TypeError, ValueError):
+        h = int(defecto)
+    return max(1, min(h, API_MAX_HOURS))
+
+
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("ai-bridge")
@@ -4916,7 +4982,7 @@ def health():
 
 @app.route("/zones")
 def zones():
-    hours = int(request.args.get("hours", ACTIVE_WINDOW_H))
+    hours = _horas_arg(ACTIVE_WINDOW_H)
     return jsonify({"zones": active_zones(hours), "window_hours": hours})
 
 @app.route("/zones/all")
@@ -4938,7 +5004,7 @@ def zones_all():
 
 @app.route("/stats/<geo3>")
 def stats_endpoint(geo3):
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     zs = zone_statistics(geo3, hours)
     if not zs:
         return jsonify({"error": f"sin datos suficientes para {geo3}"}), 404
@@ -4956,7 +5022,7 @@ def weather_endpoint(geo3):
 
 @app.route("/analysis/<geo3>")
 def analysis_zone(geo3):
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     res = analyze_zone_full(geo3, hours)
     if not res:
         return jsonify({"error": f"sin datos suficientes para {geo3}"}), 404
@@ -4964,7 +5030,7 @@ def analysis_zone(geo3):
 
 @app.route("/analysis/all")
 def analysis_all():
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     zs = active_zones()[:MAX_ZONES]
     results = []
     for z in zs:
@@ -4980,7 +5046,7 @@ def zone_sensors_endpoint(geo3):
 @app.route("/cross-validation/<geo3>")
 def cross_validation_endpoint(geo3):
     """Validación cruzada: cada sensor vs el consenso de sus vecinos."""
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     try:
         out = cross_sensor_validation(geo3, hours)
         if not out:
@@ -4995,7 +5061,7 @@ def cross_validation_endpoint(geo3):
 @app.route("/pollution-rose/<geo3>")
 def pollution_rose_endpoint(geo3):
     """Concentración media por sector de dirección del viento."""
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     zs = zone_statistics(geo3, hours)
     if not zs:
         return jsonify({"error": f"sin datos suficientes para {geo3}"}), 404
@@ -5020,7 +5086,7 @@ def rosas_endpoint(geo3):
 @app.route("/analysis-sensor/<geo3>/<path:mac>")
 def analysis_sensor(geo3, mac):
     """Análisis completo de UN sensor concreto (mac) dentro de una zona."""
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     res = analyze_zone_full(geo3, hours, mac=mac)
     if not res:
         return jsonify({"error": f"sin datos para {mac} en {geo3}"}), 404
@@ -5029,7 +5095,7 @@ def analysis_sensor(geo3, mac):
 @app.route("/analysis-sensors/<geo3>")
 def analysis_sensors_zone(geo3):
     """Análisis individual de TODOS los sensores de una zona."""
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     out = []
     for s in zone_sensors(geo3):
         r = analyze_zone_full(geo3, hours, mac=s["mac"])
@@ -5092,7 +5158,7 @@ def acustica_endpoint(geo3=None):
     recorre las activas.
     """
     try:
-        hours = int(request.args.get("hours", TIER3_HOURS))
+        hours = _horas_arg(TIER3_HOURS)
         if geo3:
             zonas = [geo3]
         else:
@@ -5137,7 +5203,7 @@ def narrativa_endpoint(geo3):
     pueda inspeccionar, y 'texto' viene vacio.
     """
     try:
-        hours = int(request.args.get("hours", TIER3_HOURS))
+        hours = _horas_arg(TIER3_HOURS)
         forzar = request.args.get("forzar") in ("1", "true", "si")
         ok, falta = narrador.disponible()
         if not ok:
@@ -5226,7 +5292,7 @@ def esod_debug(geo3):
     episodios reales.
     """
     try:
-        hours = int(request.args.get("hours", TIER3_HOURS))
+        hours = _horas_arg(TIER3_HOURS)
         mac = request.args.get("mac") or None
         raw = fetch_zone_series(geo3, hours, mac=mac, info={})
         if not raw:
@@ -5288,6 +5354,7 @@ def esod_debug(geo3):
 
 @app.route("/euskadi-debug")
 @app.route("/euskadi-debug/<geo3>")
+@_protegida("diagnóstico de Euskadi")
 def euskadi_debug(geo3=None):
     """
     Diagnóstico de la red vasca. Sin argumento usa la zona de referencia
@@ -5341,13 +5408,14 @@ def euskadi_debug(geo3=None):
 
 @app.route("/openaq-debug")
 @app.route("/openaq-debug/<geo3>")
+@_protegida("diagnóstico de OpenAQ")
 def openaq_debug(geo3=None):
     """
     Diagnóstico de la referencia global OpenAQ para una zona: qué estaciones
     oficiales hay en el radio, qué métricas miden y cuántas horas se obtienen.
     """
     geo3 = geo3 or os.getenv("OPENAQ_DEBUG_ZONE") or _primera_zona_activa()
-    hours = int(request.args.get("hours", 48))
+    hours = _horas_arg(48)
     lat, lon, nsens = zone_sensor_center(geo3)
     if lat is None:
         return jsonify({"error": f"sin posicion para la zona {geo3}"}), 404
@@ -5362,6 +5430,7 @@ def openaq_debug(geo3=None):
 
 @app.route("/eea-debug")
 @app.route("/eea-debug/<geo3>")
+@_protegida("diagnóstico de la EEA")
 def eea_debug(geo3=None):
     """
     Diagnóstico de la referencia europea EEA para una zona, con un cotejo de
@@ -5371,7 +5440,7 @@ def eea_debug(geo3=None):
     con EEA_HOUR_OFFSET sin tocar código.
     """
     geo3 = geo3 or _primera_zona_activa()
-    hours = int(request.args.get("hours", 48))
+    hours = _horas_arg(48)
     lat, lon, nsens = zone_sensor_center(geo3)
     if lat is None:
         return jsonify({"error": f"sin posicion para la zona {geo3}"}), 404
@@ -5395,37 +5464,6 @@ def eea_debug(geo3=None):
     except Exception as e:
         out["cotejo_error"] = str(e)
     return jsonify(out)
-
-# ── Acciones que cuestan o publican: token de administración ────────────────
-# El puerto 5000 no tiene autenticación. Las rutas que lanzan trabajo caro o
-# publican (refresco de la NASA, ciclo, publicación) piden la cabecera
-# X-Admin-Token con el valor de ADMIN_TOKEN (en .env, nunca en el repo).
-# - ?refrescar=1 de /aerosoles-debug: cerrado si no hay token (es nuevo).
-# - /run-cycle, /publish, /telegram/test y /summary/daily: si hay token, lo
-#   exigen; si no, siguen abiertos como hasta ahora (se avisa al arrancar)
-#   para no romper el uso actual.
-# "CHANGE_ME" (el de .env.example) cuenta como no definido.
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
-
-
-def _admin_activo():
-    return bool(ADMIN_TOKEN) and ADMIN_TOKEN != "CHANGE_ME"
-
-
-def _admin_ok():
-    if not _admin_activo():
-        return False
-    dado = request.headers.get("X-Admin-Token", "")
-    return hmac.compare_digest(dado.encode("utf-8"), ADMIN_TOKEN.encode("utf-8"))
-
-
-def _admin_denegado(que):
-    motivo = ("falta la cabecera X-Admin-Token o no coincide"
-              if _admin_activo() else
-              "desactivado: define ADMIN_TOKEN en .env y pásalo en la "
-              "cabecera X-Admin-Token")
-    return jsonify({"error": "%s: %s" % (que, motivo)}), 403
-
 
 @app.route("/aerosoles-debug")
 @app.route("/aerosoles-debug/<geo3>")
@@ -5469,6 +5507,7 @@ def aerosoles_debug(geo3=None):
 
 @app.route("/geoscf-debug")
 @app.route("/geoscf-debug/<geo3>")
+@_protegida("diagnóstico de GEOS-CF (NASA)")
 def geoscf_debug(geo3=None):
     """
     Segundo modelo (NASA GEOS-CF v2) en el punto de la zona, o de un sensor
@@ -5484,7 +5523,7 @@ def geoscf_debug(geo3=None):
     comunes.
     """
     geo3 = geo3 or _primera_zona_activa()
-    hours = int(request.args.get("hours", 168))
+    hours = _horas_arg(168)
     mac = request.args.get("mac") or None
     lat, lon, nsens = zone_sensor_center(geo3, mac=mac)
     if lat is None:
@@ -5591,6 +5630,7 @@ def _sector_dominante(rosa, m="pm25"):
 
 @app.route("/punto-debug")
 @app.route("/punto-debug/<geo3>")
+@_protegida("diagnóstico del punto de referencia")
 def punto_debug(geo3=None):
     """
     Cuanto cuesta pedir CAMS, la meteo y el viento en el CENTRO de la celda
@@ -5616,7 +5656,7 @@ def punto_debug(geo3=None):
     (docs/VALIDACION.md, caso 12); sigue sirviendo para zonas nuevas.
     """
     geo3 = geo3 or _primera_zona_activa()
-    hours = int(request.args.get("hours", 168))
+    hours = _horas_arg(168)
     mac = request.args.get("mac") or None
     slat, slon, nsens = zone_sensor_center(geo3, mac=mac)
     if slat is None:
@@ -5946,6 +5986,7 @@ def _veredicto_lag(por_metrica, offset_actual, variable,
 
 @app.route("/lag-scan")
 @app.route("/lag-scan/<geo3>")
+@_protegida("barrido de desfases")
 def lag_scan(geo3=None):
     """
     ¿Que fuente oficial tiene bien la hora? Los sensores fechan en UTC desde
@@ -5964,7 +6005,7 @@ def lag_scan(geo3=None):
     ESOD.
     """
     geo3 = geo3 or _primera_zona_activa()
-    hours = int(request.args.get("hours", 336))
+    hours = _horas_arg(336)
     # un sensor junto a una cabina sigue sus oscilaciones hora a hora mucho
     # mejor que la mediana de la zona: mas senal para fechar
     mac = request.args.get("mac") or None
@@ -6037,6 +6078,7 @@ def lag_scan(geo3=None):
     return jsonify(out)
 
 @app.route("/official-sources")
+@_protegida("fuentes oficiales")
 def official_sources_endpoint():
     """
     Qué fuente de referencia oficial le toca a cada zona activa. Útil para ver
@@ -6091,7 +6133,7 @@ def official_sources_endpoint():
 
 @app.route("/compare-official/<geo3>")
 def compare_official_endpoint(geo3):
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     zs = zone_statistics(geo3, hours)
     if not zs:
         return jsonify({"error": f"sin datos suficientes para {geo3}"}), 404
@@ -6106,7 +6148,7 @@ def compare_official_endpoint(geo3):
 
 @app.route("/compare/<geo3>")
 def compare_endpoint(geo3):
-    hours = int(request.args.get("hours", DEFAULT_HOURS))
+    hours = _horas_arg(DEFAULT_HOURS)
     zs = zone_statistics(geo3, hours)
     if not zs:
         return jsonify({"error": f"sin datos suficientes para {geo3}"}), 404

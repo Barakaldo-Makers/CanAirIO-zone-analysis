@@ -133,7 +133,8 @@ bash scripts/check.sh            # readable summary of the first active zone
 
 If `ADMIN_TOKEN` is set in `.env` (recommended whenever port 5000 is
 reachable from other machines), the endpoints that cost, publish or send
-messages ask for it in a header:
+messages, and the diagnostics that call external sources, ask for it in a
+header (`?hours=` is capped at `API_MAX_HOURS`, 720 by default):
 
 ```bash
 TOKEN=$(grep ^ADMIN_TOKEN= .env | cut -d= -f2-)
