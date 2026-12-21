@@ -3,7 +3,439 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
-## [1.8.0] — sin publicar (rama `optimizacion-p0`, 2026-12-17)
+## [1.10.3] — 2026-12-21
+
+Hallazgos de la auditoría externa del 21-dic sobre lo publicado.
+
+### Corregido
+- **Alertas mantenidas por histéresis.**
+  - **El problema:** el mensaje decía «Humedad (%) en 72.16 supera el umbral
+    warning (80)», cuando 72,16 no supera 80. Lo vio la auditoría en dos
+    nodos de `d29`, con 72,16 % y 76,1 %. El estado era correcto: un aviso
+    activo se mantiene hasta bajar del umbral × (1 − `ALERT_HYSTERESIS`), es
+    decir, de 72. La frase era falsa.
+  - **Ahora:** `detect_alerts()` marca esas alertas con `hysteresis: true` y
+    `exit_below`, y el mensaje dice «… ya está por debajo del umbral warning
+    (80), pero el aviso sigue activo hasta que baje de 72.0 (histéresis)». El
+    mismo texto llega a la web y a Telegram.
+- **rho, sesgo y n en la web (issues #4 y #5).**
+  - **rho:** `state.json` ya lo publicaba (`metrics_conf`; `ezt` PM2.5 +0,83,
+    `u33` −0,06), pero el visor lo fijaba a `null` y decía que el backend aún
+    no lo publicaba.
+  - **Sesgo y n:** nunca se guardaban. `build_confidence()` perdía la `n` de
+    la comparación y `store_analysis()` solo guardaba el rho. Ahora guarda
+    `{m}_bias` y `{m}_n`, de la misma comparación que da la etiqueta.
+  - **`metrics_conf` por zona:** cada zona publicaba el diccionario de todas
+    las zonas, con una consulta por zona. Ahora hay una sola consulta y cada
+    zona publica solo lo suyo: `{metrica: {rho, bias_pct, n}}`. La web acepta
+    las dos formas.
+- **Web: un 0 de PM o gases ya no se marca «sin dato».**
+  - **El problema:** el nodo de `d2g` leía 0 µg/m³ (la zona, de media,
+    0,02) y la tabla lo pintaba como centinela «∅».
+  - **Por qué no es un centinela:** desde `ZERO_MEANS_ABSENT`, un nodo sin ese
+    sensor ya llega como `null` («—»). Un 0 que llega es una lectura real por
+    debajo de la resolución del sensor.
+  - **Ahora:** la tabla muestra «<1» con su explicación. Solo el 0 dB de
+    ruido sigue siendo centinela. En la tarjeta, un valor positivo que
+    redondea a 0 se muestra como «<0.1».
+- **Web: el reparto del AOD suma 100 %.** Antes cada porcentaje se redondeaba
+  por separado y el total podía dar 98–102 %. Ahora se reparten por el
+  método del mayor resto.
+
+### Añadido
+- **Web, tabla de contraste:**
+  - rho, sesgo y n de `metrics_conf`;
+  - el sesgo explícito tiene prioridad sobre el deducido del factor, y el
+    tooltip dice de dónde sale.
+- **Web, punto de fiabilidad de la tarjeta:** el tooltip lleva el rho y las
+  horas emparejadas.
+- **Pruebas:** `test_auditoria.py` (11).
+
+## [1.10.2] — 2026-12-20
+
+Lo que encontró la auditoría externa del 20-dic sobre los repositorios
+publicados (motor `8e61304`, visor `cf53c38`).
+
+### Corregido
+- **El repositorio no tenía la `geoscf.py` de la 1.10.0.** `app.py` llama a
+  `geoscf.resumen_aod()`, pero el `geoscf.py` subido era el de la 1.9.1, así
+  que `test_aerosoles.py` fallaba con `AttributeError`.
+  - El servidor sí tenía la buena: su refresco del 20-dic a las 11:43 UTC
+    generó los resúmenes que salen en el log.
+  - Esta entrega vuelve a incluir `geoscf.py` (sha256 `c85c1002…`) y
+    `scripts/sonda-polvo-cams.sh`, que tampoco estaba en el repositorio.
+
+### Cambiado
+- **Acciones caras, que publican o que envían avisos, con token
+  (`ADMIN_TOKEN`).** El puerto 5000 no tiene autenticación. Las rutas
+  afectadas piden la cabecera `X-Admin-Token`, que se compara en tiempo
+  constante:
+  - `/aerosoles-debug?refrescar=1` (hasta 240 s contra la NASA) **exige el
+    token siempre**: sin `ADMIN_TOKEN` está desactivado. Ver el estado, sin
+    `refrescar`, sigue abierto.
+  - `/run-cycle`, `/publish`, `/telegram/test` y `/summary/daily` lo exigen
+    **si está definido**. Si no lo está, siguen abiertas como hasta ahora,
+    para no romper el uso actual, y el arranque lo avisa en el log.
+  - `CHANGE_ME`, el valor de `.env.example`, cuenta como no definido.
+  - La respuesta 403 no repite el token.
+  - La línea de arranque dice `admin: token` o `admin: sin token`.
+- `docker-compose.yml`: `ADMIN_TOKEN=${ADMIN_TOKEN:-}`. `.env.example`:
+  `ADMIN_TOKEN=CHANGE_ME`, con cómo generarlo.
+- Pruebas: sección E de `test_aerosoles.py`.
+
+### Aclaración sobre las fechas
+- **La fecha es la real.** La auditoría daba por hecho que el día era el
+  17-dic, pero era el 20-dic-2026: es la fecha de los logs del servidor
+  (`2026-12-20 11:43:36`) y la de los commits.
+- **Las cifras de producción son de ese día:** el primer refresco y la sonda
+  del polvo.
+
+## [1.10.1] — 2026-12-20
+
+### Corregido
+- **Aerosoles: `stale` solo cuando falta lo nuevo.**
+  - **Qué pasó:** en el primer refresco en producción, `d2g` (Bogotá) salió
+    `stale` («presupuesto de 75 s agotado») con 24 de 24 horas comunes y el
+    mismo «hasta» que las demás zonas. Pasó porque la caché empezaba vacía y
+    la NASA tardó unos 10 s por petición.
+  - **Por qué no lo era:** el llenado va de lo más nuevo a lo más antiguo, así
+    que lo que había faltado eran las horas viejas de las 48 pedidas, y el
+    dato estaba al día.
+  - **Ahora:** un llenado a medias solo es `stale` si el resumen no llega a la
+    última hora que la NASA tiene en XGC (`newer_until`). Si llega, queda una
+    nota (`fill_note`) y el estado no cambia.
+- **`retrieved_at` es la hora de descarga de cada celda.** Antes era la hora
+  de inicio de la tarea, y una ejecución dura hasta 4 minutos.
+
+### Medido en producción (20-dic, primer refresco)
+- 4 zonas en 4 celdas, 145,9 s de 240, con 14 peticiones a la NASA.
+- **Retraso del análisis:** el «hasta» era el 19-dic a las 09:00 UTC, 26,7 h
+  antes.
+- **AOD total:** Cali 0,18, Berlín 0,20, Bogotá 0,08 y Barakaldo 0,09, este
+  último `low_signal`.
+- **Polvo CAMS:** 0,0 µg/m³ en las cuatro zonas.
+
+## [1.10.0] — 2026-12-20
+
+Aerosoles en la tarjeta de zona, según el brief
+`BRIEF_AEROSOLES_GEosCF_CAMS.md` del 20-dic. Es **contexto de modelo**,
+separado de todo lo demás: no entra en el AQI, en las lecturas de CanAirIO, en
+la referencia oficial, en los factores, en la confianza ni en las alertas, y no
+se presenta como medida local ni como diagnóstico.
+
+### Añadido
+- **Reparto del AOD a 550 nm por componente** según NASA GEOS-CF, con el flujo
+  de análisis: sulfato-nitrato-amonio (SNA), orgánico, sal marina, polvo y
+  carbono negro. Lo calcula `geoscf.resumen_aod()`:
+  - **Ventana:** 24 h que acaban en la última hora con los cinco
+    componentes. No acaba «ahora», porque el análisis llega con retraso.
+  - **Medias:** sobre las horas comunes, para que el reparto no mezcle
+    ventanas distintas. Se publica la cobertura de cada componente,
+    `aod_total` y las fracciones (0..1).
+  - **Estados:** `ok`, `partial` (menos de 18 h comunes), `low_signal` (AOD
+    < 0,1: «reparto poco concluyente», nunca «aire limpio»), `stale` y
+    `unavailable`.
+- **Tarea aparte a las :20** (`AEROSOLES_MINUTE`), `refresca_aerosoles()`:
+  - nunca dos a la vez (`max_instances=1`, `coalesce` y un cerrojo propio);
+  - 240 s para toda la ejecución (`AEROSOLES_BUDGET_S`);
+  - una consulta por celda GEOS-CF: las zonas de la misma celda la comparten;
+  - si la NASA falla, reutiliza el último resultado bueno con **sus** fechas
+    (`valid_from`, `valid_until`, `retrieved_at`) y lo marca `stale`; si no
+    había ninguno, `unavailable` con el motivo;
+  - guarda en `GEOSCF_CACHE_DIR/aerosoles.json` con escritura atómica, así que
+    el resultado sobrevive a un reinicio.
+- **Quién llama a la NASA:** solo esa tarea. El ciclo y la publicación leen el
+  último resultado.
+- **Polvo cerca del suelo según CAMS** (`dust` de Open-Meteo, a 10 m):
+  - llega en la misma petición que la referencia CAMS, pero se guarda aparte
+    y no entra en la comparación;
+  - se publica la última hora modelada que no es futura, con su `valid_at`;
+  - nulo o ausente = `unavailable`, nunca 0;
+  - si Open-Meteo rechazara la variable, se repite sin ella y la referencia
+    CAMS no se ve afectada.
+  - Comprobado el 20-dic con `sonda-polvo-cams.sh` desde el servidor:
+    - en Albacete, Cali y Calgary, `dust` llega con 72 h y 0 nulos, en μg/m³;
+    - `auto` usa `cams_europe` en Albacete y `cams_global` en Cali y
+      Calgary, donde `cams_europe` contesta HTTP 400;
+    - fuera de Europa el polvo es del modelo global, más grueso;
+    - `cams_europe` no da AOD (72 nulos), pero `auto` lo completa con el
+      global.
+- **`state.json` → `zones[].aerosoles`**, con dos bloques:
+  `{geos_cf_aod, cams_dust_surface}`. El esquema está en
+  [`docs/ARQUITECTURA.md`](docs/ARQUITECTURA.md).
+- **Web:** un bloque aparte en la tarjeta, con las dos fuentes separadas:
+  - el AOD total y la barra del reparto;
+  - el periodo y su edad, calculada al mostrar;
+  - avisos de `low_signal`, `partial` y `stale`;
+  - el polvo con «hora actual» o «última hora modelada»;
+  - una nota de qué es y qué no es.
+- **`/aerosoles-debug[/<zona>]`:** qué se publicaría, dónde se guarda y qué
+  devolvió CAMS para el polvo. Con `?refrescar=1` refresca en el momento.
+- **`scripts/sonda-polvo-cams.sh`:** comprueba con peticiones reales, para
+  Albacete, Cali y Calgary y para cada dominio (`auto`, `cams_europe`,
+  `cams_global`), si llega el polvo, su unidad, las horas, los nulos y qué
+  dominio usa `auto`.
+- **Pruebas:** `test_aerosoles.py` (46), más D4b en `test_escrituras`
+  (publicar lleva el bloque y no llama a la NASA).
+
+### Cambiado
+- **Caché de GEOS-CF en un volumen:** `./cache/geoscf:/cache/geoscf` con
+  `GEOSCF_CACHE_DIR=/cache/geoscf`. Antes estaba en `/tmp/geoscf-cache` y se
+  perdía al recrear el contenedor. Si la carpeta no se puede escribir, vuelve
+  a `/tmp` y lo avisa en el log, como la caché de la EEA.
+- **«Ciclos omitidos» solo cuenta ciclos.** Una ejecución omitida de la tarea
+  de aerosoles o del resumen diario se avisa en el log, pero no suma.
+
+### Corregido
+- **Retraso de GEOS-CF:** el comentario de `/geoscf-debug` fijaba ~36 h,
+  mientras `geoscf.py` hablaba de un día. Ya no se da ninguna cifra: la edad
+  se mide en cada dato (`retraso_h`, `valid_until`).
+
+## [1.9.1] — 2026-12-20
+
+### Cambiado
+- **El ciclo corre a minutos fijos: las :05 y las :35.** Antes corría cada
+  `ANALYSIS_INTERVAL` segundos contados desde el arranque, así que su hora
+  dependía de cuándo se reiniciaba el contenedor.
+  - El 19-dic los ciclos iban a las :18 y las :48, y `canairio-sync` importaba
+    a las :25. El de las :48 veía la tanda nueva y el de las :18 no veía nada
+    nuevo de los nodos.
+  - Así, la mitad de las publicaciones repetían datos, y la web llegaba a
+    enseñar lecturas de 83 minutos.
+  - Se ve en las métricas medidas con la 1.9.0:
+    - ciclos de las :48: 112–125 llamadas de escritura;
+    - ciclos de las :18: 12–25 llamadas de escritura.
+- **Cómo se programa ahora:**
+  - `ANALYSIS_MINUTES` (sintaxis cron; por defecto `5,35`) fija los minutos,
+    cinco después de que el sync importe a las :00 y las :30.
+  - Al arrancar se lanza un ciclo a los 15 s, pero solo si el siguiente
+    programado queda a más de 10 minutos. Así nunca coinciden dos (el más
+    largo medido duró 193 s).
+  - Con `ANALYSIS_MINUTES` vacío o no válido, se programa como antes.
+  - Si el planificador llega tarde, el ciclo corre igual, una sola vez:
+    `coalesce` y 5 minutos de margen.
+- **Lo que cuesta:** el historial horario de los nodos se escribe en todos los
+  ciclos, no en uno de cada dos. Se esperan unos 350–500 puntos por ciclo,
+  todavía un 95 % menos que con la 1.8.2.
+
+### Sincronizador (`canairio-sync`, fuera de este repositorio)
+- **Importa a las :00 y las :30** (`SYNC_MINUTES`, por defecto `0,30`) en
+  lugar de dormir 3600 s tras cada importación. Esa espera se corría 1–2 s
+  por hora y cambiaba con cada reinicio. Con `SYNC_MINUTES` vacío vuelve a
+  `INTERVAL_SECONDS`.
+- **Repasa los últimos 5 minutos ya importados** (`OVERLAP_SECONDS=300`).
+  Una lectura que llegara al remoto después de cerrarse la ventana se
+  perdía para siempre, porque la siguiente empezaba justo después. Al
+  sincronizar el doble de veces hay el doble de cortes, así que el solape
+  hace más falta. Reimportar un punto lo sobrescribe igual, sin duplicar.
+
+### Añadido
+- Pruebas `test_programacion.py` (16): minutos fijos, ciclo de arranque,
+  vuelta al intervalo y APScheduler real en pausa.
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **La referencia oficial de PM2.5, en la gráfica y en el CSV.** `history.json`
+  trae `ref_pm25`, `ref_source` y `ref_n` desde la 1.8.1, pero el visor no
+  los usaba.
+  - La gráfica de PM2.5 dibuja la referencia con una línea discontinua, sin
+    unir huecos. El tooltip dice de qué proveedor es cada hora.
+  - Una nota bajo la gráfica dice en cuántas horas hay referencia y de
+    quién. En las horas con los dos datos da la mediana de nodo/oficial y
+    la correlación de Spearman, con un mínimo de 12 pares, como el backend.
+    Son valores de los 30 días publicados, sin corregir.
+  - Si un pico aplasta la escala (433 µg/m³ en `ezt` el 2-dic), el eje se
+    corta en 1,5 × el percentil 99 y la nota lo dice. El tooltip da el valor
+    real.
+  - El CSV del histórico de zona añade `ref_pm25`, `ref_source` y `ref_n`,
+    vacías en las horas sin referencia.
+- **La EEA en las etiquetas de fuente.** `u33` se valida contra la EEA desde
+  la 1.8.2, pero la tarjeta y la tabla de contraste decían «modelo CAMS».
+- **«Sin cabina a menos de 25 km» solo cuando es verdad.** `state.json` pone
+  `ref_source = "cams"` cuando la zona no se ha podido validar contra una
+  cabina, también si sus nodos no miden nada comparable (`c3n`: solo ruido,
+  con OpenAQ disponible). Si `history.json` tiene referencia para la zona, la
+  tarjeta lo dice.
+
+## [1.9.0] — 2026-12-18
+
+Segunda tanda de `REVISION_FINAL_CANAIRIO.md`: separar el cálculo de la
+escritura y no repetir trabajo. Ningún cálculo cambia. Cambian tres cosas:
+quién escribe en la historia, qué se escribe y cuántas veces se calcula lo
+mismo en un ciclo.
+
+### Cambiado
+- **Solo el ciclo escribe historia.** `zone_statistics()` escribía en
+  InfluxDB (`esod_history`, dos puntos de `pm_factor_history`,
+  `ref_history`) y actualizaba el estado de las alertas cada vez que se
+  llamaba. Eso incluía los nueve endpoints de consulta (`/stats`,
+  `/analysis`, `/analysis/all`, `/analysis-sensor`, `/analysis-sensors`,
+  `/compare`, `/compare-official`, `/pollution-rose`, `/narrativa`). Así,
+  una consulta con otra ventana (`/analysis/u33?hours=720`) metía en la
+  historia puntos calculados con esa ventana. Y cualquier consulta entre dos
+  ciclos contaba como una observación más para la persistencia de las
+  alertas.
+  - Ahora esas escrituras pasan por `_persistir()`, que solo escribe dentro
+    de `_contexto_ciclo()`: el ciclo programado y `/run-cycle`.
+  - Fuera del ciclo se calcula y se responde igual, sin escribir.
+  - `/publish` a mano no es un ciclo: publica la web, pero no escribe
+    historia.
+- **`ref_history`: la referencia de cada sensor va en su propia serie.**
+  Desde la 1.6.0, el análisis de cada sensor busca cabinas alrededor de ese
+  sensor. Su referencia se guardaba con los mismos tags que la de la zona,
+  e InfluxDB sobrescribía la serie de la zona. El `ref_pm25` de una hora en
+  `history.json` era el del último sensor analizado. Ahora la serie de cada
+  sensor lleva el tag `mac`. Los lectores de zona (`ref_history_state`, y
+  `_load_ref_history` para `history.json`) filtran `"mac" = ''`.
+- **`esod_history` y `ref_history`: solo se escribe lo que cambia.** Cada
+  ciclo reescribía las 48 h de la ventana con los mismos valores, en el
+  mismo instante; InfluxDB los sobrescribía sin cambiar nada.
+  - Ahora se recuerda lo escrito (measurement + tags + hora → campos) y se
+    omiten los puntos idénticos. Solo se escriben las horas nuevas y las que
+    cambian por datos que llegaron tarde.
+  - Un punto se recuerda solo cuando la escritura sale bien, así que una
+    escritura fallida se reintenta en el ciclo siguiente.
+  - La memoria guarda solo las horas que el ciclo puede volver a escribir:
+    la ventana más larga más un día (3 días por defecto, unas 16.000
+    entradas y ~10 MB con la red actual). Tope: 50.000 entradas (~32 MB).
+  - Esa memoria se pierde al reiniciar: el primer ciclo tras un arranque lo
+    escribe todo una vez, como antes.
+- **La publicación reutiliza la estadística de zona del análisis.**
+  `publish_site()` recalculaba `zone_statistics()` de cada zona, aunque el
+  análisis del mismo ciclo acababa de calcularla con la misma ventana
+  (`DEFAULT_HOURS` y `PUBLISH_HOURS` valen 48). Eso repetía la validación
+  cruzada, CAMS, la cabina, la rosa, el CAQI... y escribía otra vez los
+  factores de PM.
+  - Dentro del ciclo, la publicación toma una copia de lo ya calculado. La
+    clave es zona, sensor y ventana.
+  - Si no hay copia, se calcula como antes. Es el caso de `/publish` a mano,
+    de una zona cuyo tier no tocaba en este ciclo y de una ventana distinta.
+  - Con las mismas entradas, `/publish` (que recalcula) da los mismos campos
+    de zona que el ciclo (que reutiliza).
+
+### Diferencias funcionales
+- **Las consultas ya no rellenan la historia.** `/analysis/<geo3>?hours=720`
+  y similares ya no escriben `ref_history`, `esod_history` ni
+  `pm_factor_history`. Si se usaba así para rellenar huecos, eso deja de
+  funcionar.
+- **Las alertas solo avanzan con el ciclo.** Las alertas que devuelve un
+  endpoint se calculan contra el estado del último ciclo, pero ya no lo
+  modifican.
+- **`ref_history` de zona.** El primer ciclo tras el despliegue reescribe
+  las últimas 48 h con la referencia de la zona. Las horas anteriores que
+  quedaron mezcladas con referencias de sensor (en `ezt`, por ejemplo)
+  siguen así hasta que salgan de los 30 días de `history.json`. No se tocan
+  datos históricos.
+- **`pm_factor_history` de zona.** Ahora entran 2 puntos por ciclo en vez
+  de 4. Los que desaparecen eran los mismos factores, calculados sobre la
+  misma ventana un minuto después. La mediana diaria se calcula sobre la
+  mitad de puntos, con los mismos valores.
+- **Validaciones cruzadas.** Desaparecen las de la publicación para las
+  zonas ya analizadas en el ciclo: de ~9 por ciclo a ~5.
+- **Coherencia entre análisis y web.** En un ciclo, la web muestra la misma
+  validación cruzada, nota de la rosa, CAQI, episodios y correlaciones
+  ambientales que el análisis. Antes se recalculaban un momento después y
+  podían diferir si entraba una lectura nueva entre medias.
+
+### Añadido
+- Línea `[métricas]`:
+  - las escrituras se desglosan como
+    `(N puntos, X sin cambios; Y fuera del ciclo)`;
+  - nuevo campo `| estadísticas de zona reutilizadas al publicar N`.
+- Pruebas: `test_escrituras.py` (32).
+  - A: `ref_history` por sensor.
+  - B: solo el ciclo escribe.
+  - C: solo lo que cambia, memoria acotada y dos ciclos a la vez.
+  - D: reutilización en la publicación.
+
+## [1.8.2] — 2026-12-17
+
+Fuentes de referencia oficial, tras revisar u33, d29 y ezt con los datos
+del servidor del 17-dic. Ningún cálculo cambia; cambia qué estaciones
+llegan a usarse.
+
+### Corregido
+- **EEA: sin lista de estaciones no había respaldo europeo.** El AQViewer
+  devolvía 503 (32 veces en 72 h) y la caché de metadatos estaba vacía:
+  vivía en `/tmp` del contenedor y cada despliegue la borraba. Así, cuando
+  OpenAQ dejó de recibir los datos alemanes (el 23-nov, las cuatro
+  estaciones de Berlín y Brandeburgo a la vez), `u33` se quedó sin
+  referencia: la EEA no llegaba a pedir datos, aunque su servicio de datos
+  sí respondía (1.547 ficheros de Alemania en 48 h, 50 de Berlín).
+  - Si la descarga falla, se usa la copia del disco aunque haya caducado
+    (las estaciones casi nunca se mueven), con un aviso.
+  - No se reintenta en cada llamada: una vez por `EEA_METADATA_RETRY` (1 h).
+  - La caché va al volumen `./cache/eea` (`EEA_CACHE_DIR=/cache/eea`); si
+    no se puede escribir, vuelve a `/tmp` con un aviso.
+  - `scripts/semilla-eea.py` genera una copia inicial a partir del
+    `stations.rds` del paquete de R EEAaq (mismas columnas que el
+    AQViewer), con el propio parser de `eea.py`. Se ejecuta en un PC
+    (~2,5 GB de RAM), no en el servidor.
+- **OpenAQ pedía estaciones muertas.** OpenAQ conserva estaciones paradas
+  hace años (en Berlín, DEBE064 desde 2021 y DEBE063 desde 2023).
+  `find_locations()` descarta las que llevan más de `OPENAQ_MAX_AGE_H`
+  (168 h) sin datos, antes del tope de `OPENAQ_MAX_LOCATIONS`.
+- **OpenAQ daba por perdidos los 429.** Ahora espera lo que digan
+  `Retry-After` o `x-ratelimit-reset` y reintenta una vez si la espera no
+  pasa de `OPENAQ_RETRY_MAX_S` (30 s).
+- **Euskadi gastaba una descarga en Munoa**, que solo mide benceno,
+  etilbenceno, ortoxileno, tolueno y meteorología. Una estación cuya
+  cabecera no trae ninguna métrica del proyecto se aparta
+  `EUSKADI_SIN_METRICAS_TTL` (24 h) y no cuenta para `EUSKADI_MAX_FETCH`.
+
+### Diferencias funcionales
+- Donde una estación muerta (OpenAQ) o sin métricas (Euskadi) ocupaba un
+  hueco, ahora puede entrar otra estación en el promedio de la referencia.
+  Con los datos de prueba: antes A y B, ahora A, B y C.
+- `u33` puede volver a tener referencia, por la EEA, si se siembra la
+  caché o vuelve el AQViewer.
+- `d29` (Cali) no cambia: OpenAQ no tiene ninguna estación oficial a menos
+  de 25 km (el máximo de su API) y la EEA solo cubre Europa; sigue con CAMS.
+
+### Añadido
+- Pruebas: `test_eea_metadatos.py` (12), `test_openaq_fuentes.py` (10),
+  `test_euskadi_sin_metricas.py` (6).
+
+## [1.8.1] — 2026-12-17
+
+### Corregido
+- **La referencia oficial de PM2.5 no llegaba nunca a `history.json`.**
+  `_load_ref_history()` hacía `int(p["time"])` sobre fechas RFC 3339
+  (`'2026-11-17T16:00:00Z'`): el `ValueError` vaciaba la serie entera
+  («ref_history no disponible: invalid literal for int()…» en el log). Y
+  aunque no hubiera fallado, `publish_site()` buscaba con la fecha en texto
+  del histórico de análisis: las claves no habrían coincidido nunca. Pasaba
+  desde que se añadió la serie (14-oct-2026, `5bf0cf1`): el `history.json`
+  del 17-dic a las 15:35 UTC tenía 3.604 puntos y ninguno con referencia,
+  con unos 2.200 valores horarios guardados en `ref_history`.
+  - Los dos lados se cruzan ahora por **(zona, hora UTC)** con
+    `_hora_utc()`, que acepta «Z», «+00:00», otros desplazamientos,
+    nanosegundos y epoch en segundos. `t` se publica sin cambiar.
+  - Igual que antes: media horaria de `v` por zona y proveedor, PM2.5,
+    µg/m³, 2 decimales. Los ceros cuentan, los nulos no.
+  - Una fecha ilegible se descarta sin abortar el resto; el cliente se
+    cierra siempre; una consulta fallida (`None`) se distingue de una
+    respuesta vacía (`{}`).
+  - **`ref_n`** = cuántos proveedores tenían dato en esa zona y hora
+    (normalmente 1). Si hay más de uno, se publica el primero según el
+    orden de la cadena de referencia ya documentada (red vasca → OpenAQ →
+    EEA) y no se promedian. Antes ganaba, sin regla escrita, el último por
+    orden alfabético; como no se exportaba nada, no hay salida publicada que
+    cambie.
+- Las pruebas que suplantaban `_load_ref_history` aceptan el parámetro
+  nuevo `diag`.
+
+### Añadido
+- Una línea `[ref_history]` por publicación: horas de referencia válidas,
+  fechas descartadas, cruces por zona, referencias sin punto de análisis y
+  errores. `WARNING` si hay referencia y análisis y ninguna hora coincide
+  (el fallo de hasta ahora) o si había cruces esperados y no se exportó
+  ninguno.
+- `tests/test_ref_history.py` (24): reproduce el fallo con la versión
+  anterior, cubre los formatos de fecha, cero, nulo, fecha corrupta, dos
+  zonas, dos proveedores, respuesta vacía y fallo, y comprueba el
+  `history.json` final contra el conjunto esperado calculado aparte.
+
+## [1.8.0] — 2026-12-17
 
 Primera tanda de la revisión de rendimiento (informe de DeepSeek y segunda
 revisión del 17-dic). Ningún resultado científico cambia con posiciones

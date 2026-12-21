@@ -40,12 +40,15 @@ Endpoints:
 """
 import os
 import json
+import copy
 import math
+import re
 import time
 import datetime as _dt
 import logging
 import threading
 import contextlib
+import hmac
 import collections
 import urllib.parse
 import requests
@@ -104,6 +107,15 @@ TELEGRAM_THREAD_ID = os.getenv("TELEGRAM_THREAD_ID", "")
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "8"))  # hora local
 
 ANALYSIS_INTERVAL = int(os.getenv("ANALYSIS_INTERVAL", "1800"))   # s (30 min)
+# Minutos de cada hora a los que corre el ciclo (sintaxis cron: "5,35",
+# "*/30"...). Por defecto :05 y :35, cinco minutos después de que
+# canairio-sync importe los datos de los nodos (:00 y :30). Vacío: lo de
+# antes, cada ANALYSIS_INTERVAL segundos contados desde el arranque, con lo
+# que la hora del ciclo dependía de cuándo se reiniciaba el contenedor.
+ANALYSIS_MINUTES  = os.getenv("ANALYSIS_MINUTES", "5,35").strip()
+# Al arrancar se lanza un ciclo enseguida solo si el siguiente programado
+# queda a más de esto: así nunca coinciden dos (el más largo medido, 193 s).
+ARRANQUE_MARGEN_S = 600
 MAX_ZONES         = int(os.getenv("MAX_ZONES", "0"))    # 0 = sin límite (tiers)
 DEFAULT_HOURS     = int(os.getenv("DEFAULT_HOURS", "48"))
 ACTIVE_WINDOW_H   = int(os.getenv("ACTIVE_WINDOW_H", "24"))  # ventana para "zona activa"
@@ -342,7 +354,12 @@ def _metricas_linea(d, total):
              f" | influx {f['influx']:.1f} s, {sum(c.values())} consultas"
              f" ({cats or 'ninguna'}), {d['clientes']['creados']} clientes,"
              f" {d['escrituras']['llamadas']} escrituras"
-             f" ({d['escrituras']['puntos']} puntos)"
+             f" ({d['escrituras']['puntos']} puntos"
+             + (f", {d['escrituras']['puntos_sin_cambios']} sin cambios"
+                if d['escrituras']['puntos_sin_cambios'] else "")
+             + (f"; {d['escrituras']['omitidas_fuera_del_ciclo']} fuera del ciclo"
+                if d['escrituras']['omitidas_fuera_del_ciclo'] else "")
+             + ")"
              f" | externos {f['externos']:.1f} s, {d['externos']['peticiones']} peticiones"
              f" | git {f['git']:.1f} s | json {f['json']:.1f} s"
              f" | resto {max(0.0, total - medido):.1f} s")
@@ -352,6 +369,9 @@ def _metricas_linea(d, total):
     for k in ("zonas", "publicacion"):
         if d["n"][k]:
             linea += f" | {k} {f[k]:.1f} s"
+    if d["n"]["stats_reutilizadas"]:
+        linea += (f" | estadísticas de zona reutilizadas al publicar "
+                  f"{d['n']['stats_reutilizadas']}")
     if d["incidencias"]:
         linea += " | incidencias: " + ", ".join(
             f"{k} {v}" for k, v in sorted(d["incidencias"].items()))
@@ -399,6 +419,75 @@ class _ClienteContado(InfluxDBClient):
             pass
         with _fase("influx"):
             return super().write_points(points, *a, **k)
+
+
+# ── Quién escribe (1.9.0) ───────────────────────────────────────────────────
+# zone_statistics() calcula y además escribía historia científica (histórico
+# ESOD, factores de PM, referencia oficial) y el estado de las alertas, la
+# llamara quien la llamara: el ciclo, la publicación y nueve endpoints de
+# consulta (/stats, /analysis, /compare, /narrativa...). Una consulta a mano
+# cambiaba la histéresis de las alertas y añadía puntos al historial de
+# factores. Ahora esas escrituras pasan por _persistir(): dentro del ciclo de
+# análisis (el programado o /run-cycle, publicación incluida) se hacen; fuera
+# se calcula igual, pero no se escribe nada.
+_ciclo_ctx = threading.local()
+
+
+@contextlib.contextmanager
+def _contexto_ciclo():
+    """El ciclo de análisis: único sitio donde el análisis escribe historia.
+    También guarda las estadísticas de zona del ciclo para reutilizarlas al
+    publicar (ver _stats_del_ciclo). Anidado no abre otro."""
+    if getattr(_ciclo_ctx, "activo", False):
+        yield
+        return
+    _ciclo_ctx.activo = True
+    _ciclo_ctx.stats = {}
+    try:
+        yield
+    finally:
+        _ciclo_ctx.activo = False
+        _ciclo_ctx.stats = {}
+
+
+def _en_ciclo():
+    return getattr(_ciclo_ctx, "activo", False)
+
+
+def _guarda_stats_ciclo(geo3, mac, hours, zs):
+    """Dentro del ciclo, guarda una COPIA de la estadística de zona/sensor para
+    que la publicación no la recalcule (ver _stats_del_ciclo)."""
+    if _en_ciclo() and zs is not None:
+        _ciclo_ctx.stats[(geo3, mac, int(hours))] = copy.deepcopy(zs)
+
+
+def _stats_del_ciclo(geo3, mac, hours):
+    """
+    La estadística que el análisis de ESTE ciclo ya calculó para la misma zona
+    (o sensor) y la misma ventana, en copia: quien la reciba puede modificarla
+    sin tocar la guardada. None si no la hay (publicación manual, zona que no
+    tocaba en este ciclo por su tier, ventana distinta): entonces se calcula.
+
+    Antes la publicación recalculaba zone_statistics() de cada zona aunque el
+    análisis lo acabara de hacer con la misma ventana (DEFAULT_HOURS y
+    PUBLISH_HOURS valen 48): validación cruzada, CAMS, cabina, rosa... dos
+    veces por ciclo, y dos puntos de factor de PM en vez de uno.
+    """
+    if not _en_ciclo():
+        return None
+    zs = _ciclo_ctx.stats.get((geo3, mac, int(hours)))
+    if zs is None:
+        return None
+    _metr_suma("n", "stats_reutilizadas")
+    return copy.deepcopy(zs)
+
+
+def _persistir(fn, *a, **k):
+    """Hace la escritura 'fn' solo dentro del ciclo; fuera la omite y la cuenta."""
+    if _en_ciclo():
+        return fn(*a, **k)
+    _metr_suma("escrituras", "omitidas_fuera_del_ciclo")
+    return None
 
 
 # Peticiones HTTP a terceros: se mide envolviendo requests.Session.request,
@@ -634,6 +723,57 @@ def _esod_db():
     c.switch_database(ANALYSIS_DB)
     return c
 
+# ── Escribir solo lo que cambia (1.9.0) ─────────────────────────────────────
+# esod_history y ref_history llevan la hora como timestamp: reescribir una
+# hora es idempotente. Pero cada ciclo reescribía las 48 h enteras de cada
+# zona, cada sensor y cada métrica: unos 10.400 puntos cada 30 min (medido el
+# 17/18-dic) en un disco mecánico, casi todos iguales a los ya guardados. Se
+# recuerda en memoria lo escrito y solo se manda lo nuevo o lo que cambió: la
+# hora en curso, las que llegan tarde y las que la fuente corrige. Al
+# arrancar no hay memoria y el primer ciclo lo escribe todo, como antes.
+#
+# Solo hace falta recordar las horas que el ciclo puede volver a escribir: la
+# ventana más larga más un día de margen (3 días con los valores por defecto,
+# unas 16.000 entradas y ~10 MB con la red de dic-2026). Al pasar el tope se
+# olvida lo anterior a eso; el tope está para que una red que crezca no se
+# coma la memoria del contenedor (512 MB): 50.000 entradas son ~32 MB.
+_YA_ESCRITO = {}                 # (measurement, tags, time_ns) -> fields
+_YA_ESCRITO_TOPE = 50000         # entradas; al pasarlo se olvida lo viejo
+_YA_ESCRITO_DIAS = max(DEFAULT_HOURS, PUBLISH_HOURS, ESOD_HIST_WRITE_H) / 24.0 + 1
+# El ciclo programado y /run-cycle pueden coincidir: sin el cerrojo, la poda
+# de un hilo mientras el otro anota da «dictionary changed size during
+# iteration» (reproducido con 4 hilos en las pruebas).
+_YA_ESCRITO_LOCK = threading.Lock()
+
+
+def _sin_repetidos(puntos):
+    """Los puntos que no se han escrito ya con los mismos campos, y las marcas
+    para recordarlos cuando la escritura salga bien."""
+    nuevos, marcas = [], []
+    with _YA_ESCRITO_LOCK:
+        for p in puntos:
+            k = (p["measurement"], tuple(sorted(p["tags"].items())), p["time"])
+            if _YA_ESCRITO.get(k) == p["fields"]:
+                continue
+            nuevos.append(p)
+            marcas.append((k, dict(p["fields"])))
+    if len(puntos) > len(nuevos):
+        _metr_suma("escrituras", "puntos_sin_cambios", len(puntos) - len(nuevos))
+    return nuevos, marcas
+
+
+def _recuerda_escritos(marcas):
+    with _YA_ESCRITO_LOCK:
+        for k, v in marcas:
+            _YA_ESCRITO[k] = v
+        if len(_YA_ESCRITO) > _YA_ESCRITO_TOPE:
+            corte = (time.time() - _YA_ESCRITO_DIAS * 86400) * 1e9
+            for k in [k for k in _YA_ESCRITO if k[2] < corte]:
+                del _YA_ESCRITO[k]
+            if len(_YA_ESCRITO) > _YA_ESCRITO_TOPE:     # nunca debería pasar
+                _YA_ESCRITO.clear()
+
+
 def _esod_hist_save(geo3, mac, metric, t, v):
     """
     Graba en la BD de análisis los valores horarios que han pasado el rango
@@ -657,12 +797,14 @@ def _esod_hist_save(geo3, mac, metric, t, v):
             "time": int(ti) * 1000000000,
             "fields": {"v": float(vi)},
         })
+    puntos, marcas = _sin_repetidos(puntos)
     if not puntos:
         return
     try:
         c = _esod_db()
         c.write_points(puntos)
         c.close()
+        _recuerda_escritos(marcas)       # solo si se escribió de verdad
     except Exception as e:
         log.debug("esod: no pude grabar histórico %s/%s: %s", geo3, metric, e)
 
@@ -753,10 +895,17 @@ def _esod_rescata(t, v, cand, hist_m):
     return r_hist, r_run
 
 # ── Repositorio de referencia oficial (fuente futura de TPB-D) ───────────────
-def _ref_hist_save(geo3, provider, series):
+def _ref_hist_save(geo3, provider, series, mac=None):
     """
     Guarda la serie horaria de la cabina oficial en la BD de análisis. Idempotente
     por timestamp, igual que esod_history. series = {metrica: {epoch_hora: valor}}.
+
+    Tag 'mac' (1.9.0): solo en la referencia buscada para UN sensor. El análisis
+    de cada sensor busca cabinas alrededor de ESE sensor, y hasta la 1.8.2 lo
+    guardaba con los mismos tags que la zona: InfluxDB sobrescribía la serie de
+    la zona y en cada hora quedaba la del último sensor analizado (en ezt,
+    Barakaldo o Galdakao según el orden). La serie de zona no lleva 'mac', como
+    siempre, y quien la lee filtra con "mac" = ''.
     """
     if not REF_HIST_ENABLE or not series:
         return
@@ -766,21 +915,26 @@ def _ref_hist_save(geo3, provider, series):
             if val is None:
                 continue
             try:
+                tags = {"geo3": geo3, "provider": provider or "oficial",
+                        "metric": m}
+                if mac:
+                    tags["mac"] = mac
                 puntos.append({
                     "measurement": "ref_history",
-                    "tags": {"geo3": geo3, "provider": provider or "oficial",
-                             "metric": m},
+                    "tags": tags,
                     "time": int(th) * 1000000000,
                     "fields": {"v": float(val)},
                 })
             except (TypeError, ValueError):
                 continue
+    puntos, marcas = _sin_repetidos(puntos)
     if not puntos:
         return
     try:
         c = _esod_db()
         c.write_points(puntos, batch_size=5000)
         c.close()
+        _recuerda_escritos(marcas)       # solo si se escribió de verdad
     except Exception as e:
         log.debug("ref_history: no pude grabar %s: %s", geo3, e)
 
@@ -800,7 +954,9 @@ def ref_history_state(geo3=None):
     out = {}
     try:
         c = _esod_db()
-        w = f"WHERE time > now() - {REF_HIST_DAYS}d"
+        # solo la serie de ZONA: las de cada sensor (tag mac, 1.9.0)
+        # multiplicarían las horas y darían por completos días que no lo son
+        w = f"WHERE time > now() - {REF_HIST_DAYS}d AND \"mac\" = ''"
         if geo3:
             w += f" AND \"geo3\"='{geo3}'"
         res = c.query(f'SELECT COUNT("v") AS n FROM "ref_history" {w} '
@@ -1379,14 +1535,20 @@ def detect_alerts(stats_by_metric, confidence=None, prev_alerts=None,
                     continue   # no persistente aún
             level = lvl; thr = umb; break
         # histéresis: mantener alerta activa hasta bajar HYSTERESIS%
+        por_histeresis = False
         if level is None and was_active:
             for lvl, umb in [("critical", th["critical"]), ("warning", th["warn"])]:
                 if was_active == lvl and val >= umb * (1 - HYSTERESIS):
-                    level = lvl; thr = umb; break
+                    level = lvl; thr = umb; por_histeresis = True; break
         if level:
-            alerts.append({"parameter": m, "value": val, "level": level,
-                           "threshold": thr,
-                           "confidence": conf or "sin_referencia"})
+            a = {"parameter": m, "value": val, "level": level,
+                 "threshold": thr, "confidence": conf or "sin_referencia"}
+            if por_histeresis:
+                # el valor ya está por debajo del umbral: la alerta sigue
+                # porque aún no ha bajado de umbral × (1 - HYSTERESIS)
+                a["hysteresis"] = True
+                a["exit_below"] = round(thr * (1 - HYSTERESIS), 2)
+            alerts.append(a)
     return alerts
 
 # ── Clima Open-Meteo (con caché en memoria) ─────────────────────────────────
@@ -1581,13 +1743,24 @@ def fetch_reference(geo3, hours, lat=None, lon=None):
     if hit and now - hit[0] < SATCOMP_CACHE_TTL:
         return hit[1]
     past_days = max(1, min(92, (hours // 24) + 1))
-    hourly = ",".join(list(SAT_VARS.values()) + ["aerosol_optical_depth"])
+    variables = list(SAT_VARS.values()) + ["aerosol_optical_depth"]
+    if not _CAMS_POLVO["rechazado"]:
+        variables.append("dust")
     params = {"latitude": round(lat, 4), "longitude": round(lon, 4),
-              "hourly": hourly, "past_days": past_days, "forecast_days": 1,
-              "timezone": "UTC"}
+              "hourly": ",".join(variables), "past_days": past_days,
+              "forecast_days": 1, "timezone": "UTC"}
     r = requests.get(OPEN_METEO_AQ_URL, params=params, timeout=30)
+    if getattr(r, "status_code", 200) == 400 and "dust" in variables:
+        # si la API rechazara 'dust', la referencia CAMS no puede caer por
+        # un dato de contexto: se repite sin él y no se vuelve a pedir
+        log.warning("CAMS: Open-Meteo rechaza 'dust' (%s); se deja de pedir",
+                    r.text[:200])
+        _CAMS_POLVO["rechazado"] = True
+        params["hourly"] = ",".join(v for v in variables if v != "dust")
+        r = requests.get(OPEN_METEO_AQ_URL, params=params, timeout=30)
     r.raise_for_status()
-    h = r.json().get("hourly", {})
+    j = r.json()
+    h = j.get("hourly", {})
     times = h.get("time", [])
     def to_epoch(s):
         return int(time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M"))) \
@@ -1603,8 +1776,70 @@ def fetch_reference(geo3, hours, lat=None, lon=None):
     aod = h.get("aerosol_optical_depth") or []
     out["aod"] = {idx[i]: aod[i] for i in range(len(aod))
                   if i in idx and aod[i] is not None}
+    _guarda_polvo_cams(lat, lon, h, idx,
+                       (j.get("hourly_units") or {}).get("dust"), now)
     _sat_cache[key] = (now, out)
     return out
+
+
+# ── Polvo cerca del suelo (CAMS vía Open-Meteo): contexto, no análisis ──────
+# Llega en la misma petición que la referencia CAMS, pero se guarda APARTE:
+# el dict de referencia lo recorren la comparación y el cotejo, y el polvo
+# no es una métrica de los sensores. Un nulo o un campo ausente NUNCA se
+# convierte en 0: se publica 'unavailable'.
+_CAMS_POLVO = {"rechazado": False}
+_cams_polvo = {}      # (lat, lon redondeados) -> serie y metadatos
+CAMS_POLVO_VIEJO_H = float(os.getenv("CAMS_POLVO_VIEJO_H", "6"))
+
+
+def _clave_punto(lat, lon):
+    return (round(float(lat), 3), round(float(lon), 3))
+
+
+def _guarda_polvo_cams(lat, lon, hourly, idx, unidad, ahora):
+    presente = "dust" in (hourly or {})
+    arr = (hourly or {}).get("dust") or []
+    serie = {}
+    for i, x in enumerate(arr):
+        if i in idx and x is not None:
+            try:
+                serie[idx[i]] = float(x)
+            except (TypeError, ValueError):
+                pass
+    _cams_polvo[_clave_punto(lat, lon)] = {
+        "presente": presente, "unidad": unidad, "serie": serie,
+        "nulos": sum(1 for x in arr if x is None), "recibido": ahora}
+
+
+def polvo_cams_bloque(lat, lon, ahora=None):
+    """Bloque 'cams_dust_surface' de la tarjeta: la última hora modelada que
+    no es futura (la respuesta trae también la previsión de hoy)."""
+    ahora = time.time() if ahora is None else ahora
+    base = {"model": "CAMS via Open-Meteo", "quantity": "dust",
+            "level": "near surface (10 m)", "unit": "µg/m³"}
+    e = _cams_polvo.get(_clave_punto(lat, lon))
+    if _CAMS_POLVO["rechazado"]:
+        return dict(base, status="unavailable",
+                    reason="Open-Meteo rechazó la variable dust")
+    if not e:
+        return dict(base, status="unavailable",
+                    reason="todavía no hay consulta CAMS en este punto")
+    if e.get("unidad"):
+        base["unit"] = e["unidad"]
+    base["retrieved_at"] = _iso_utc(e["recibido"])
+    if not e["presente"]:
+        return dict(base, status="unavailable",
+                    reason="la respuesta no trae la variable dust")
+    pasadas = [t for t in e["serie"] if t <= ahora]
+    if not pasadas:
+        return dict(base, status="unavailable",
+                    reason="sin valores hasta ahora: todos nulos")
+    t = max(pasadas)
+    b = dict(base, status="ok", value=round(e["serie"][t], 1),
+             valid_at=_iso_utc(t))
+    if ahora - t > CAMS_POLVO_VIEJO_H * 3600:
+        b["status"] = "stale"
+    return b
 
 def compare_with_reference(series_clean, reference):
     """
@@ -1903,7 +2138,8 @@ def build_confidence(comp):
             continue
         out[m] = {"label": confidence_label(c),
                   "spearman_rho": c.get("spearman_rho"),
-                  "bias_pct": c.get("bias_pct")}
+                  "bias_pct": c.get("bias_pct"),
+                  "n": c.get("n")}
     return out
 
 def merge_confidence(cams_conf, official_conf, official_source="oficial"):
@@ -2921,7 +3157,7 @@ def zone_statistics(geo3, hours, mac=None):
         try:
             lo_m, hi_m = METRICS[m]["range"]
             ok_m = (v >= lo_m) & (v <= hi_m)
-            _esod_hist_save(geo3, mac, m, t[ok_m], v[ok_m])
+            _persistir(_esod_hist_save, geo3, mac, m, t[ok_m], v[ok_m])
         except Exception as e:
             log.debug("esod: histórico %s/%s no grabado: %s", geo3, m, e)
         tc, vc, info = clean_series(t, v, m, hist=hist)
@@ -3022,8 +3258,8 @@ def zone_statistics(geo3, hours, mac=None):
                             info["corrected_last"] = round(lv * info["factor"], 2)
                             info["raw_last"] = lv
                     result["pm_corrections"] = corr
-                    _save_pm_factor_history(geo3, corr, basis=_cams_basis(),
-                                            mac=mac)
+                    _persistir(_save_pm_factor_history, geo3, corr,
+                               basis=_cams_basis(), mac=mac)
         except Exception as e:
             log.warning("comparacion CAMS no disponible para %s: %s", geo3, e)
     # comparación con estaciones OFICIALES como 2ª referencia. Cadena:
@@ -3045,7 +3281,8 @@ def zone_statistics(geo3, hours, mac=None):
                 # guarda la serie horaria de cabina: es el material del que
                 # TPB-D construye su subespacio, y hasta ahora se tiraba
                 try:
-                    _ref_hist_save(geo3, off_meta.get("provider"), off)
+                    _persistir(_ref_hist_save, geo3,
+                               off_meta.get("provider"), off, mac=mac)
                 except Exception as e:
                     log.debug("ref_history no grabado para %s: %s", geo3, e)
                 off_comp = compare_with_reference(series_clean, off)
@@ -3086,8 +3323,8 @@ def zone_statistics(geo3, hours, mac=None):
                                 entry["corrected_last"] = round(
                                     lv * info["factor"], 2)
                                 entry["raw_last"] = lv
-                        _save_pm_factor_history(geo3, corr_off, basis=prov,
-                                                mac=mac)
+                        _persistir(_save_pm_factor_history, geo3, corr_off,
+                                   basis=prov, mac=mac)
         except Exception as e:
             log.warning("comparacion oficial no disponible para %s: %s", geo3, e)
     # P1.2: corrección de PM por humedad — modelo lineal + fórmula Malm/EPA
@@ -3180,7 +3417,9 @@ def zone_statistics(geo3, hours, mac=None):
         stats_by_metric, confidence,
         prev_alerts=_last_alerts.get(_clave_al),
         series_recent=series_clean)
-    _last_alerts[_clave_al] = result["alerts"]
+    # el estado de las alertas (persistencia/histéresis) es del ciclo: una
+    # consulta lo lee, pero no lo cambia
+    _persistir(_last_alerts.__setitem__, _clave_al, result["alerts"])
     # P2.3: episodios sostenidos — excluye métricas no_fiable (misma lógica
     # que las alertas, confidence ya calculada aquí)
     result["episodes"] = detect_episodes(series_clean, confidence)
@@ -3286,11 +3525,19 @@ def rules_summary(zs, weather):
     for a in zs["alerts"]:
         m = a["parameter"]
         label = METRICS.get(m, {}).get("label", m)
+        if a.get("hysteresis"):
+            # Sin esto el mensaje decía «72,16 supera el umbral (80)»: el
+            # estado era correcto (histéresis), pero la frase, falsa.
+            msg = (f"{label} en {a['value']}: ya está por debajo del umbral "
+                   f"{a['level']} ({a['threshold']}), pero el aviso sigue "
+                   f"activo hasta que baje de {a['exit_below']} (histéresis).")
+        else:
+            msg = (f"{label} en {a['value']} supera el umbral "
+                   f"{a['level']} ({a['threshold']}).")
         alerts.append({
             "parameter": m, "value": a["value"], "level": a["level"],
             "confidence": a.get("confidence", "sin_referencia"),
-            "message": f"{label} en {a['value']} supera el umbral "
-                       f"{a['level']} ({a['threshold']})."})
+            "message": msg})
     status = ("critical" if any(a["level"] == "critical" for a in alerts)
               else "warning" if alerts else "ok")
     # nota sobre fiabilidad: distingue no_fiable (excluidos) de dudoso (cautela)
@@ -3403,6 +3650,12 @@ def store_analysis(result):
                 fields[f"{m}_conf"] = conf_code[lab]
             if c.get("spearman_rho") is not None:
                 fields[f"{m}_rho"] = float(c["spearman_rho"])
+            # sesgo y nº de horas emparejadas de la misma comparación que dio
+            # el rho: _read_metrics_conf() ya los buscaba y nunca estaban
+            if c.get("bias_pct") is not None:
+                fields[f"{m}_bias"] = float(c["bias_pct"])
+            if c.get("n") is not None:
+                fields[f"{m}_n"] = float(c["n"])
         for m, info in (result.get("pm_corrections") or {}).items():
             if info.get("factor") is not None:
                 fields[f"{m}_corr_factor"] = float(info["factor"])
@@ -3926,12 +4179,77 @@ def _read_metrics_conf(p):
         return {}
 
 
-def _load_ref_history(days):
-    """{geo3: {epoch_s: {pm25, source, n}}} desde ref_history."""
-    out = {}
+# Orden de la cadena de referencia oficial de fetch_official_any(): red
+# vasca -> OpenAQ -> EEA. Se reutiliza para elegir valor si en una misma zona
+# y hora hay dato de más de un proveedor (no es una regla científica nueva:
+# es la preferencia que ya aplica la cadena al elegir referencia).
+_ORDEN_PROVEEDOR_REF = ("euskadi", "openaq", "eea")
+
+
+def _hora_utc(t):
+    """
+    Clave horaria común para cruzar series: segundos Unix de la hora UTC en
+    punto. Acepta RFC 3339 con «Z», «+00:00» u otro desplazamiento (con o sin
+    fracción de segundo, que InfluxDB da hasta en nanosegundos) y epoch en
+    segundos (int o texto de dígitos). Devuelve None si no se puede
+    interpretar, o si la fecha no lleva zona horaria (ambigua).
+    """
+    if t is None or isinstance(t, bool):
+        return None
+    try:
+        if isinstance(t, (int, float)):
+            v = int(t)
+        else:
+            txt = str(t).strip()
+            if re.fullmatch(r"-?\d{1,11}", txt):
+                v = int(txt)
+            else:
+                if txt.endswith(("Z", "z")):
+                    txt = txt[:-1] + "+00:00"
+                txt = re.sub(r"(\.\d{6})\d+", r"\1", txt)   # ns -> µs
+                d = _dt.datetime.fromisoformat(txt)
+                if d.tzinfo is None:
+                    return None
+                v = int(d.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v - (v % 3600)
+
+
+def _load_ref_history(days, diag=None):
+    """
+    Serie horaria de la referencia oficial de PM2.5 por zona, desde la medida
+    "ref_history" de la BD de análisis:
+
+        {geo3: {hora_utc: {"pm25": µg/m³ (2 decimales), "source": proveedor,
+                           "n": proveedores con dato esa hora}}}
+
+    'hora_utc' es la clave de _hora_utc(): la misma que publish_site() calcula
+    para cada punto del histórico de análisis, así que el cruce no depende de
+    cómo venga escrita la fecha. (Hasta la 1.8.0 aquí se hacía int() sobre una
+    fecha RFC 3339: la excepción vaciaba la serie entera y ningún punto de
+    history.json llevó nunca referencia.)
+
+    Media horaria de "v" por zona y proveedor, como antes. Los ceros cuentan;
+    los nulos no. Una fecha que no se puede leer se descarta sin abortar el
+    resto. Si en una zona y hora hay más de un proveedor, se publica el primero
+    según _ORDEN_PROVEEDOR_REF (los demás, por orden alfabético) y "n" dice
+    cuántos tenían dato: no se promedian.
+
+    Devuelve None si la consulta falla (distinto de {}: respuesta vacía).
+    'diag', si se pasa, recibe: estado (ok | vacia | error), horas_validas,
+    fechas_descartadas, valores_nulos y error.
+    """
+    d = diag if diag is not None else {}
+    d.update(estado="error", horas_validas=0, fechas_descartadas=0,
+             valores_nulos=0, error=None)
+    por_hora = {}
+    c = None
     try:
         c = _esod_db()
-        w = f'WHERE time > now() - {days}d AND "metric" = \'pm25\''
+        # solo la serie de zona: sin tag "mac" (las de sensor lo llevan, 1.9.0)
+        w = (f'WHERE time > now() - {days}d AND "metric" = \'pm25\' '
+             f'AND "mac" = \'\'')
         res = c.query(f'SELECT mean("v") AS v FROM "ref_history" {w} '
                       f'GROUP BY "geo3", "provider", time(1h) fill(none)')
         for (_m, tags), pts in res.items():
@@ -3940,18 +4258,360 @@ def _load_ref_history(days):
             g = tags["geo3"]
             prov = tags.get("provider") or "oficial"
             for p in pts:
-                t = int(p["time"])
                 v = p.get("v")
                 if v is None:
+                    d["valores_nulos"] += 1
                     continue
-                entry = out.setdefault(g, {}).setdefault(t, {})
-                entry["pm25"] = round(float(v), 2)
-                entry["source"] = prov
-                entry["n"] = entry.get("n", 0) + 1
-        c.close()
+                k = _hora_utc(p.get("time"))
+                if k is None:
+                    d["fechas_descartadas"] += 1
+                    continue
+                try:
+                    por_hora.setdefault(g, {}).setdefault(k, {})[prov] = float(v)
+                except (TypeError, ValueError):
+                    d["valores_nulos"] += 1
     except Exception as e:
+        d.update(estado="error", error=f"{type(e).__name__}: {e}")
+        _metr_suma("incidencias", "ref_history_error")
         log.warning("ref_history no disponible: %s", e)
+        return None
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _orden(prov):
+        return ((_ORDEN_PROVEEDOR_REF.index(prov), "")
+                if prov in _ORDEN_PROVEEDOR_REF
+                else (len(_ORDEN_PROVEEDOR_REF), prov))
+
+    out = {}
+    for g, horas in por_hora.items():
+        for k, provs in horas.items():
+            elegido = min(provs, key=_orden)
+            out.setdefault(g, {})[k] = {"pm25": round(provs[elegido], 2),
+                                        "source": elegido, "n": len(provs)}
+    d["horas_validas"] = sum(len(h) for h in out.values())
+    d["estado"] = "ok" if out else "vacia"
     return out
+
+
+def _diagnostico_ref(diag, ref_hist, claves_analisis, points, t_invalidas=0):
+    """
+    Una línea por publicación sobre el cruce del histórico con la referencia:
+    horas de referencia válidas, fechas descartadas, coincidencias por zona,
+    referencias sin punto de análisis y errores. Avisa (WARNING) si había
+    coincidencias esperadas y no se exportó ninguna, o si hay referencia pero
+    ninguna hora coincide (lo que pasaba hasta la 1.8.0). Devuelve el resumen.
+    """
+    claves_ref = {(g, k) for g, horas in (ref_hist or {}).items() for k in horas}
+    esperadas = claves_ref & claves_analisis
+    por_zona = collections.Counter(p["geo3"] for p in points
+                                   if p.get("ref_pm25") is not None)
+    exportadas = sum(por_zona.values())
+    resumen = {
+        "estado": diag.get("estado"), "error": diag.get("error"),
+        "horas_validas": diag.get("horas_validas", 0),
+        "fechas_descartadas": diag.get("fechas_descartadas", 0),
+        "esperadas": len(esperadas), "exportadas": exportadas,
+        "por_zona": dict(sorted(por_zona.items())),
+        "ref_sin_punto": len(claves_ref - claves_analisis),
+        "t_analisis_invalidas": t_invalidas,
+    }
+    zonas = ", ".join(f"{g} {n}" for g, n in resumen["por_zona"].items()) or "ninguna"
+    log.info("[ref_history] %s: %d horas de referencia válidas, %d fechas "
+             "descartadas | cruzadas %d de %d esperadas (%s) | referencia sin "
+             "punto de análisis %d | horas de análisis ilegibles %d%s",
+             resumen["estado"], resumen["horas_validas"],
+             resumen["fechas_descartadas"], exportadas, len(esperadas), zonas,
+             resumen["ref_sin_punto"], t_invalidas,
+             f" | error: {resumen['error']}" if resumen["error"] else "")
+    if esperadas and not exportadas:
+        log.warning("[ref_history] había %d horas de referencia que cruzar y "
+                    "no se exportó ninguna", len(esperadas))
+    elif claves_ref and claves_analisis and not esperadas:
+        log.warning("[ref_history] hay %d horas de referencia y %d de análisis "
+                    "pero ninguna coincide: ¿claves o ventanas distintas?",
+                    len(claves_ref), len(claves_analisis))
+    return resumen
+
+
+# ── Aerosoles: contexto de MODELO para la tarjeta de zona (brief 20-dic) ─────
+# Reparto del AOD a 550 nm por componente según NASA GEOS-CF (flujo de
+# análisis, con retraso) y polvo cerca del suelo según CAMS. NO entra en el
+# análisis: ni en el AQI, ni en las lecturas, ni en la referencia oficial, ni
+# en factores, confianza o alertas. La NASA se consulta solo desde una tarea
+# aparte (:20 por defecto), nunca desde el ciclo ni la publicación, que leen
+# el último resultado guardado.
+AEROSOLES_ENABLED = os.getenv("AEROSOLES_ENABLED", "1") == "1"
+AEROSOLES_MINUTE = os.getenv("AEROSOLES_MINUTE", "20").strip()
+# Presupuesto de TODA la ejecución (todas las celdas). Cada celda gasta como
+# mucho GEOSCF_BUDGET_S y cada petición HTTP GEOSCF_HTTP_TIMEOUT (60 s).
+AEROSOLES_BUDGET_S = float(os.getenv("AEROSOLES_BUDGET_S", "240"))
+# horas que se piden: 48 para que quepan 24 comunes aunque falte alguna
+AEROSOLES_PEDIR_H = int(os.getenv("AEROSOLES_PEDIR_H", "48"))
+_aerosoles = {"zonas": {}, "cargado": False}
+_aerosoles_lock = threading.Lock()          # estado en memoria y fichero
+_aerosoles_en_marcha = threading.Lock()     # un refresco a la vez
+_zonas_publicadas = []
+_ESTADOS_ORDEN = ("unavailable", "stale", "partial", "low_signal", "ok")
+
+
+def _iso_utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _estado_por_flags(flags):
+    for e in _ESTADOS_ORDEN:
+        if e in flags:
+            return e
+    return "ok"
+
+
+def _ruta_aerosoles():
+    try:
+        d = geoscf.dir_cache()
+    except OSError:
+        d = geoscf.GEOSCF_CACHE_DIR
+    return os.path.join(d, "aerosoles.json")
+
+
+def _carga_aerosoles(forzar=False):
+    """Último resultado guardado en disco (sobrevive a reinicios si
+    GEOSCF_CACHE_DIR es un volumen)."""
+    with _aerosoles_lock:
+        if _aerosoles["cargado"] and not forzar:
+            return
+        try:
+            with open(_ruta_aerosoles(), encoding="utf-8") as f:
+                d = json.load(f)
+            _aerosoles["zonas"] = dict(d.get("zonas") or {})
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("[aerosoles] no se pudo leer %s: %s",
+                        _ruta_aerosoles(), e)
+        _aerosoles["cargado"] = True
+
+
+def _guarda_aerosoles():
+    """Escritura atómica: quien lea el fichero ve el anterior o el nuevo,
+    nunca uno a medias."""
+    with _aerosoles_lock:
+        datos = json.dumps({"version": 1, "zonas": _aerosoles["zonas"]},
+                           ensure_ascii=False)
+    ruta = _ruta_aerosoles()
+    tmp = "%s.%d.tmp" % (ruta, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(datos)
+        os.replace(tmp, ruta)
+    except Exception as e:
+        log.warning("[aerosoles] no se pudo guardar %s: %s", ruta, e)
+
+
+def _zonas_para_aerosoles():
+    if _zonas_publicadas:
+        return list(_zonas_publicadas)
+    with _aerosoles_lock:
+        guardadas = list(_aerosoles["zonas"])
+    if guardadas:
+        return guardadas
+    return [z["geo3"] for z in all_zones_tiered() if z.get("tier") == 1]
+
+
+def _bloque_geos_vacio(motivo, ahora):
+    return {"model": "NASA GEOS-CF v2", "quantity": "AOD550", "unit": "1",
+            "status": "unavailable", "flags": ["unavailable"],
+            "reason": motivo, "checked_at": _iso_utc(ahora)}
+
+
+def _bloque_geos(res, celda, ahora):
+    b = {"model": "NASA GEOS-CF v2", "stream": geoscf.GEOSCF_STREAM,
+         "collection": geoscf.GEOSCF_XGC, "quantity": "AOD550", "unit": "1",
+         "window_hours": res["window_hours"],
+         "valid_from": _iso_utc(res["valid_from"]),
+         "valid_until": _iso_utc(res["valid_until"]),
+         "retrieved_at": _iso_utc(ahora), "checked_at": _iso_utc(ahora),
+         "aod_total": res["aod_total"], "aod": res["aod"],
+         "fractions": res["fractions"], "dominant": res["dominant"],
+         "common_hours": res["common_hours"],
+         "min_common_hours": res["min_common_hours"],
+         "coverage": res["coverage"],
+         "signal_threshold": res["signal_threshold"],
+         "flags": [f for f in res["flags"] if f != "ok"],
+         "cell": {k: celda.get(k) for k in ("lat", "lon", "dist_km")}}
+    b["status"] = _estado_por_flags(b["flags"])
+    return b
+
+
+def refresca_aerosoles(zonas=None, ahora=None):
+    """Tarea de fondo (:20): refresca el reparto de AOD de cada zona. Nunca
+    dos a la vez: si ya hay una en marcha, esta no hace nada."""
+    if not (AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED):
+        return {"omitido": "apagado"}
+    if not _aerosoles_en_marcha.acquire(blocking=False):
+        log.warning("[aerosoles] ya hay un refresco en marcha: este se omite")
+        return {"omitido": "otro refresco en marcha"}
+    try:
+        _carga_aerosoles()
+        with _metricas("aerosoles"):
+            return _refresca_aerosoles(zonas, ahora)
+    finally:
+        _aerosoles_en_marcha.release()
+
+
+def _refresca_aerosoles(zonas, ahora):
+    t0 = time.time()
+    ahora = time.time() if ahora is None else ahora
+    zonas = list(zonas or _zonas_para_aerosoles())
+    nuevos = {}                        # geo3 -> (bloque | None, motivo)
+    grupos = {}                        # celda GEOS-CF -> zonas que caen en ella
+    try:
+        ej = geoscf.eje(geoscf.GEOSCF_XGC)
+    except Exception as e:
+        ej = None
+        for g in zonas:
+            nuevos[g] = (None, "eje de la NASA no disponible: %s" % e)
+    # fin de la última hora que la NASA dice tener en XGC: si el resumen
+    # acaba ahí, el dato es tan nuevo como puede ser
+    fin_eje = (geoscf._cubo(ej, ej["n_tiempo"] - 1) + 3600) if ej else None
+    if ej:
+        for g in zonas:
+            try:
+                lat, lon = _punto_ref(g)
+            except Exception as e:
+                nuevos[g] = (None, "sin punto de referencia: %s" % e)
+                continue
+            c = geoscf.celda(lat, lon, ej)
+            gr = grupos.setdefault((c["iy"], c["ix"]),
+                                   {"lat": lat, "lon": lon, "celda": c,
+                                    "zonas": []})
+            gr["zonas"].append(g)
+    for gr in grupos.values():
+        restante = AEROSOLES_BUDGET_S - (time.time() - t0)
+        if restante < 5:
+            for g in gr["zonas"]:
+                nuevos[g] = (None, "presupuesto de %gs agotado"
+                             % AEROSOLES_BUDGET_S)
+            continue
+        try:
+            comp = geoscf.fetch_components(
+                AEROSOLES_PEDIR_H, lat=gr["lat"], lon=gr["lon"],
+                presupuesto=min(geoscf.GEOSCF_BUDGET_S, restante))
+            traza = dict(geoscf._ultima.get(geoscf.GEOSCF_XGC) or {})
+            res = geoscf.resumen_aod(comp)
+        except Exception as e:
+            for g in gr["zonas"]:
+                nuevos[g] = (None, "error: %s" % e)
+            continue
+        if res["status"] == "unavailable":
+            motivo = res.get("reason") or "sin datos"
+            if traza.get("parcial"):
+                motivo += " (%s)" % traza["parcial"]
+            for g in gr["zonas"]:
+                nuevos[g] = (None, motivo)
+            continue
+        # hora de descarga real de esta celda (la tarea puede durar minutos)
+        b = _bloque_geos(res, gr["celda"], ahora + (time.time() - t0))
+        b["checked_at"] = _iso_utc(ahora)
+        if traza.get("parcial"):
+            # El llenado va de lo más nuevo a lo más antiguo: si se corta,
+            # lo que falta suele ser lo VIEJO. Solo es 'stale' si además el
+            # resumen no llega a la última hora que tiene la NASA (en
+            # producción, el 20-dic, d2g salía 'stale' por no haber traído
+            # las 24 h más antiguas de las 48 pedidas, con el dato al día).
+            if fin_eje is not None and res["valid_until"] < fin_eje:
+                b["flags"].append("stale")
+                b["stale_reason"] = traza["parcial"]
+                b["newer_until"] = _iso_utc(fin_eje)
+                b["status"] = _estado_por_flags(b["flags"])
+            else:
+                b["fill_note"] = traza["parcial"]
+        for g in gr["zonas"]:
+            nuevos[g] = (b, None)
+    with _aerosoles_lock:
+        previo = copy.deepcopy(_aerosoles["zonas"])
+    resultado = {}
+    for g in zonas:
+        b, motivo = nuevos.get(g, (None, "sin procesar"))
+        if b is not None:
+            resultado[g] = copy.deepcopy(b)
+            continue
+        v = previo.get(g)
+        if v and v.get("valid_until") and v.get("status") != "unavailable":
+            # se reutiliza el último bueno TAL CUAL: conserva valid_from,
+            # valid_until y retrieved_at; solo se marca como viejo
+            v = copy.deepcopy(v)
+            v["flags"] = [f for f in v.get("flags", []) if f != "stale"]
+            v["flags"].append("stale")
+            v["status"] = _estado_por_flags(v["flags"])
+            v["stale_reason"] = motivo
+            v["checked_at"] = _iso_utc(ahora)
+            resultado[g] = v
+        else:
+            resultado[g] = _bloque_geos_vacio(motivo, ahora)
+    with _aerosoles_lock:
+        _aerosoles["zonas"].update(resultado)
+    _guarda_aerosoles()
+    seg = time.time() - t0
+    partes = []
+    for g in zonas:
+        b = resultado[g]
+        if b.get("valid_until"):
+            fin = _dt.datetime.strptime(b["valid_until"], "%Y-%m-%dT%H:%M:%SZ")
+            edad = (ahora - _calendar.timegm(fin.timetuple())) / 3600.0
+            partes.append("%s %s hasta %s (hace %.1f h), AOD %.3f, %s/%s h, "
+                          "descargado %s" % (
+                              g, b["status"], b["valid_until"], edad,
+                              b.get("aod_total") or 0.0, b.get("common_hours"),
+                              b.get("window_hours"), b.get("retrieved_at")))
+        else:
+            partes.append("%s %s (%s)" % (g, b["status"], b.get("reason")))
+    log.info("[aerosoles] %d zonas en %d celdas, %.1f s (presupuesto %g s) | %s",
+             len(zonas), len(grupos), seg, AEROSOLES_BUDGET_S,
+             " | ".join(partes))
+    return {"zonas": resultado, "celdas": len(grupos),
+            "segundos": round(seg, 1)}
+
+
+def _bloque_aerosoles_zona(g, ahora=None):
+    """Lo que publica la tarjeta. Solo LEE: no llama a la NASA ni a CAMS."""
+    if not AEROSOLES_ENABLED:
+        return None
+    ahora = time.time() if ahora is None else ahora
+    _carga_aerosoles()
+    with _aerosoles_lock:
+        geos = copy.deepcopy(_aerosoles["zonas"].get(g))
+    if geos is None:
+        geos = _bloque_geos_vacio("todavía no se ha refrescado", ahora)
+        geos.pop("checked_at", None)
+    try:
+        lat, lon = _punto_ref(g)
+        polvo = polvo_cams_bloque(lat, lon, ahora)
+    except Exception as e:
+        polvo = {"model": "CAMS via Open-Meteo", "quantity": "dust",
+                 "status": "unavailable", "reason": str(e)}
+    return {"geos_cf_aod": geos, "cams_dust_surface": polvo}
+
+
+def _programa_aerosoles(sch):
+    """Tarea de los aerosoles: a su minuto, sin solapes y sin acumular."""
+    if not (AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED):
+        return "apagados"
+    from apscheduler.triggers.cron import CronTrigger
+    try:
+        disparo = CronTrigger(minute=AEROSOLES_MINUTE, timezone=sch.timezone)
+    except ValueError as e:
+        log.error("AEROSOLES_MINUTE=%r no vale (%s): aerosoles apagados",
+                  AEROSOLES_MINUTE, e)
+        return "apagados (AEROSOLES_MINUTE no vale)"
+    sch.add_job(refresca_aerosoles, disparo, id="aerosoles",
+                max_instances=1, coalesce=True, misfire_grace_time=600)
+    return "minuto %s" % AEROSOLES_MINUTE
 
 
 def publish_site():
@@ -3977,6 +4637,9 @@ def publish_site():
             f'WHERE time > now() - 6h GROUP BY "geo3"')
         st_name = {0: "ok", 1: "warning", 2: "critical"}
         conf_name = {2: "fiable", 1: "dudoso", 0: "no_fiable"}
+        # rho / sesgo / n de todas las zonas en una consulta; cada zona publica
+        # el suyo (antes cada zona llevaba el diccionario de TODAS)
+        mc_todas = _read_metrics_conf(None)
         zones = []
         for (mname, tags), pts in last.items():
             if not tags:
@@ -4007,9 +4670,9 @@ def publish_site():
                 "prediction": p.get("pred") or "",
                 "confidence": {"pm25": cf("pm25c"), "pm10": cf("pm10c"),
                                "no2": cf("no2c"), "o3": cf("o3c")},
-                # rho / sesgo / n por métrica: la web ya los lee, pero el
-                # backend no los publicaba. Issue #5.
-                "metrics_conf": _read_metrics_conf(p),
+                # rho / sesgo / n por métrica frente a la referencia de la
+                # zona (issues #4 y #5): {metrica: {rho, bias_pct, n}}
+                "metrics_conf": mc_todas.get(tags.get("geo3")) or {},
                 "pm25_corr_factor": p.get("pm25f"),
                 # referencia usada para validar: euskadi | openaq | cams
                 "ref_source": p.get("refsrc") or "cams",
@@ -4027,9 +4690,14 @@ def publish_site():
             f'mean("db_last") AS noise_db, mean("status_code") AS status '
             f'FROM "{ANALYSIS_MEAS}" WHERE time > now() - {publisher.HISTORY_DAYS}d '
             f'GROUP BY "geo3", time(1h) fill(none)')
-        # Serie de referencia oficial por zona (issue #4)
-        ref_hist = _load_ref_history(publisher.HISTORY_DAYS)
+        # Serie de referencia oficial por zona (issue #4). Se cruza por
+        # (zona, hora UTC) con _hora_utc() en los dos lados; "t" se publica
+        # tal como viene de InfluxDB, sin cambiar su formato.
+        ref_diag = {}
+        ref_hist = _load_ref_history(publisher.HISTORY_DAYS, diag=ref_diag)
         points = []
+        claves_analisis = set()
+        t_invalidas = 0
         for (mname, tags), pts in hist.items():
             if not tags:
                 continue
@@ -4040,13 +4708,19 @@ def publish_site():
                       "noise_db": _r(p.get("noise_db")),
                       "status": _r(p.get("status"))}
                 # Añadir referencia si existe para esta zona y hora
-                ref_entry = ref_hist.get(g, {}).get(p["time"])
-                if ref_entry:
-                    pt["ref_pm25"] = ref_entry.get("pm25")
-                    pt["ref_source"] = ref_entry.get("source", "oficial")
-                    pt["ref_n"] = ref_entry.get("n", 0)
+                k = _hora_utc(p.get("time"))
+                if k is None:
+                    t_invalidas += 1
+                else:
+                    claves_analisis.add((g, k))
+                    ref_entry = (ref_hist or {}).get(g, {}).get(k)
+                    if ref_entry:
+                        pt["ref_pm25"] = ref_entry.get("pm25")
+                        pt["ref_source"] = ref_entry.get("source", "oficial")
+                        pt["ref_n"] = ref_entry.get("n", 0)
                 points.append(pt)
         c.close()
+        _diagnostico_ref(ref_diag, ref_hist, claves_analisis, points, t_invalidas)
         # análisis individual por sensor dentro de cada zona
         nombres = _sensor_names()
         # última lectura de cada sensor: UNA lectura para todo (fichas de
@@ -4095,7 +4769,11 @@ def publish_site():
             z["sensors"] = sens_list
             # notas de zona: consenso entre sensores, rosa, CAQI, episodios y corr. ambiental
             try:
-                zst = zone_statistics(g, PUBLISH_HOURS)
+                # la del análisis de este ciclo si la hay (misma zona y
+                # ventana); si no, se calcula como antes
+                zst = _stats_del_ciclo(g, None, PUBLISH_HOURS)
+                if zst is None:
+                    zst = zone_statistics(g, PUBLISH_HOURS)
                 if zst:
                     cross = zst.get("cross_sensor") or {}
                     if cross.get("notes"):
@@ -4124,6 +4802,14 @@ def publish_site():
                     z["rosas"] = ro
             except Exception as e:
                 log.warning("rosas no disponibles para %s: %s", g, e)
+            # aerosoles: contexto de modelo, del último refresco guardado
+            try:
+                aer = _bloque_aerosoles_zona(g)
+                if aer:
+                    z["aerosoles"] = aer
+            except Exception as e:
+                log.warning("aerosoles no disponibles para %s: %s", g, e)
+        _zonas_publicadas[:] = [z["geo3"] for z in zones if z.get("geo3")]
         with _fase("json"):
             publisher.export_json(zones, points,
                                   meta={"measurement": MEASUREMENT, "source": "CanAirIO"})
@@ -4153,6 +4839,7 @@ def analyze_zone_full(geo3, hours, mac=None, skip_weather=False):
     zs = zone_statistics(geo3, hours, mac=mac)
     if not zs:
         return None
+    _guarda_stats_ciclo(geo3, mac, hours, zs)
     weather = None
     if not skip_weather:
         try:
@@ -4709,6 +5396,77 @@ def eea_debug(geo3=None):
         out["cotejo_error"] = str(e)
     return jsonify(out)
 
+# ── Acciones que cuestan o publican: token de administración ────────────────
+# El puerto 5000 no tiene autenticación. Las rutas que lanzan trabajo caro o
+# publican (refresco de la NASA, ciclo, publicación) piden la cabecera
+# X-Admin-Token con el valor de ADMIN_TOKEN (en .env, nunca en el repo).
+# - ?refrescar=1 de /aerosoles-debug: cerrado si no hay token (es nuevo).
+# - /run-cycle, /publish, /telegram/test y /summary/daily: si hay token, lo
+#   exigen; si no, siguen abiertos como hasta ahora (se avisa al arrancar)
+#   para no romper el uso actual.
+# "CHANGE_ME" (el de .env.example) cuenta como no definido.
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+
+def _admin_activo():
+    return bool(ADMIN_TOKEN) and ADMIN_TOKEN != "CHANGE_ME"
+
+
+def _admin_ok():
+    if not _admin_activo():
+        return False
+    dado = request.headers.get("X-Admin-Token", "")
+    return hmac.compare_digest(dado.encode("utf-8"), ADMIN_TOKEN.encode("utf-8"))
+
+
+def _admin_denegado(que):
+    motivo = ("falta la cabecera X-Admin-Token o no coincide"
+              if _admin_activo() else
+              "desactivado: define ADMIN_TOKEN en .env y pásalo en la "
+              "cabecera X-Admin-Token")
+    return jsonify({"error": "%s: %s" % (que, motivo)}), 403
+
+
+@app.route("/aerosoles-debug")
+@app.route("/aerosoles-debug/<geo3>")
+def aerosoles_debug(geo3=None):
+    """
+    Lo que publicaría la tarjeta de aerosoles de cada zona, dónde se guarda
+    y qué ha devuelto CAMS para el polvo en cada punto. Con ?refrescar=1
+    lanza el refresco de la NASA ahora (puede tardar AEROSOLES_BUDGET_S);
+    si ya hay uno en marcha, no lanza otro.
+    """
+    refresco = None
+    if request.args.get("refrescar"):
+        if not _admin_ok():
+            return _admin_denegado("refresco manual de la NASA")
+        r = refresca_aerosoles(zonas=[geo3] if geo3 else None)
+        refresco = {k: v for k, v in r.items() if k != "zonas"}
+    _carga_aerosoles()
+    with _aerosoles_lock:
+        guardadas = sorted(_aerosoles["zonas"])
+    zonas = [geo3] if geo3 else sorted(set(guardadas) | set(_zonas_publicadas))
+    ruta = _ruta_aerosoles()
+    out = {"enabled": AEROSOLES_ENABLED and geoscf.GEOSCF_ENABLED,
+           "minuto": AEROSOLES_MINUTE, "presupuesto_s": AEROSOLES_BUDGET_S,
+           "cache_dir": geoscf.GEOSCF_CACHE_DIR,
+           "cache_dir_efectiva": os.path.dirname(ruta), "fichero": ruta,
+           "fichero_existe": os.path.exists(ruta),
+           "zonas_publicadas": list(_zonas_publicadas),
+           "zonas": {g: _bloque_aerosoles_zona(g) for g in zonas},
+           "cams_polvo_puntos": {
+               "%s,%s" % k: {"presente": e["presente"], "unidad": e["unidad"],
+                             "horas": len(e["serie"]), "nulos": e["nulos"],
+                             "ultima_hora": (_iso_utc(max(e["serie"]))
+                                             if e["serie"] else None),
+                             "recibido": _iso_utc(e["recibido"])}
+               for k, e in sorted(_cams_polvo.items())},
+           "cams_polvo_rechazado": _CAMS_POLVO["rechazado"]}
+    if refresco is not None:
+        out["refresco"] = refresco
+    return jsonify(out)
+
+
 @app.route("/geoscf-debug")
 @app.route("/geoscf-debug/<geo3>")
 def geoscf_debug(geo3=None):
@@ -4721,7 +5479,9 @@ def geoscf_debug(geo3=None):
     SOLO LECTURA: no toca el analisis ni el historico. GEOS-CF se valido
     con este endpoint el 24-nov-2026 y se descarto como referencia
     (docs/VALIDACION.md, caso 11). Por defecto 7 dias: GEOS-CF llega con
-    ~36 h de retraso y el cotejo pide al menos 24 horas comunes.
+    retraso (el flujo de análisis; geoscf.py habla de un día, y
+    retraso_h lo mide en cada llamada) y el cotejo pide al menos 24 horas
+    comunes.
     """
     geo3 = geo3 or _primera_zona_activa()
     hours = int(request.args.get("hours", 168))
@@ -5357,6 +6117,8 @@ def compare_endpoint(geo3):
 
 @app.route("/publish")
 def publish_endpoint():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("publicación manual")
     with _metricas("publicación manual"):
         nz, npts = publish_site()
     return jsonify({"published": bool(nz or npts), "zones": nz, "points": npts,
@@ -5365,18 +6127,24 @@ def publish_endpoint():
 @app.route("/run-cycle")
 def run_cycle_endpoint():
     """Dispara el ciclo de analisis ahora (analiza zonas, guarda historico, avisa)."""
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("ciclo manual")
     with _metricas("ciclo manual"):
         scheduled_analysis()
     return jsonify({"triggered": True})
 
 @app.route("/telegram/test")
 def telegram_test():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("prueba de Telegram")
     ok = telegram_send("\u2705 ai-bridge: prueba de Telegram correcta.")
     return jsonify({"sent": ok,
                     "configured": bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)})
 
 @app.route("/summary/daily")
 def summary_daily_endpoint():
+    if _admin_activo() and not _admin_ok():
+        return _admin_denegado("resumen diario")
     daily_summary()
     return jsonify({"triggered": True})
 
@@ -5389,7 +6157,7 @@ def scheduled_analysis():
     Tier 3 (< TIER3_HOURS): solo estadística, sin meteo ni rosa, cada 6 ciclos.
     Tier 4 (históricas): una vez al día, solo estadística.
     """
-    with _metricas("ciclo") as m:
+    with _metricas("ciclo") as m, _contexto_ciclo():
         _ciclo(m)
 
 
@@ -5437,25 +6205,67 @@ def _ciclo(m):
     except Exception as e:
         log.error("[AI] ciclo fallido: %s", e)
 
-if __name__ == "__main__":
+def _programa_ciclos(sch, ahora=None):
+    """
+    Programa el ciclo en 'sch' y devuelve cómo, para el log de arranque.
+
+    Con ANALYSIS_MINUTES (por defecto "5,35") corre a esos minutos de cada
+    hora, y además una vez al arrancar si el siguiente queda a más de
+    ARRANQUE_MARGEN_S. Si ANALYSIS_MINUTES está vacío o no vale, cada
+    ANALYSIS_INTERVAL segundos desde el arranque, como hasta la 1.9.0.
+    """
     from datetime import datetime, timedelta
+    ahora = ahora or datetime.now(sch.timezone)
+    if ANALYSIS_MINUTES:
+        from apscheduler.triggers.cron import CronTrigger
+        try:
+            disparo = CronTrigger(minute=ANALYSIS_MINUTES, timezone=sch.timezone)
+        except ValueError as e:
+            log.error("ANALYSIS_MINUTES=%r no vale (%s): ciclo cada %d s",
+                      ANALYSIS_MINUTES, e, ANALYSIS_INTERVAL)
+            disparo = None
+        if disparo is not None:
+            # coalesce + margen: si el planificador llega tarde (máquina
+            # cargada) el ciclo corre igual, una sola vez, en vez de perderse
+            sch.add_job(scheduled_analysis, disparo, id="ciclo",
+                        coalesce=True, misfire_grace_time=300)
+            siguiente = disparo.get_next_fire_time(None, ahora)
+            if (siguiente - ahora).total_seconds() > ARRANQUE_MARGEN_S:
+                sch.add_job(scheduled_analysis, "date", id="ciclo_arranque",
+                            run_date=ahora + timedelta(seconds=15))
+                return f"minutos {ANALYSIS_MINUTES} + uno al arrancar"
+            return f"minutos {ANALYSIS_MINUTES}"
+    sch.add_job(scheduled_analysis, "interval", seconds=ANALYSIS_INTERVAL,
+                id="ciclo", next_run_time=ahora + timedelta(seconds=15))
+    return f"cada {ANALYSIS_INTERVAL} s"
+
+if __name__ == "__main__":
     from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
     sch = BackgroundScheduler()
-    sch.add_job(scheduled_analysis, "interval", seconds=ANALYSIS_INTERVAL,
-                next_run_time=datetime.now() + timedelta(seconds=15))
+    programa = _programa_ciclos(sch)
+    programa_aer = _programa_aerosoles(sch)
     sch.add_job(daily_summary, "cron", hour=DAILY_SUMMARY_HOUR, minute=0)
 
     def _ciclo_omitido(ev):
         # el ciclo anterior seguía en marcha (max_instances=1) o no se pudo
-        # lanzar a su hora: si pasa, el ciclo dura más que ANALYSIS_INTERVAL
-        _ciclos_omitidos["n"] += 1
-        log.warning("[métricas] ejecución omitida de %s (%d desde el arranque)",
-                    ev.job_id, _ciclos_omitidos["n"])
+        # lanzar a su hora: si pasa, el ciclo dura más que el hueco entre dos.
+        # Solo cuentan los ciclos; la de aerosoles o el resumen se avisan.
+        if str(ev.job_id).startswith("ciclo"):
+            _ciclos_omitidos["n"] += 1
+        log.warning("[métricas] ejecución omitida de %s (%d ciclos desde el "
+                    "arranque)", ev.job_id, _ciclos_omitidos["n"])
     sch.add_listener(_ciclo_omitido, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
     sch.start()
-    log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo=%ds | "
+    if not _admin_activo():
+        log.warning("ADMIN_TOKEN sin definir: /run-cycle, /publish, "
+                    "/telegram/test y /summary/daily quedan abiertos a quien "
+                    "llegue al puerto 5000, y el refresco manual de "
+                    "aerosoles (?refrescar=1) desactivado")
+    log.info("ai-bridge v2 | db=%s meas=%s | modelo=%s | ciclo: %s | "
+             "aerosoles: %s | admin: %s | "
              "tiers=%d/%d/%dh | historico=%s | telegram=%s | resumen=%02d:00",
-             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, ANALYSIS_INTERVAL,
+             INFLUX_DB, MEASUREMENT, OLLAMA_MODEL, programa, programa_aer,
+             "token" if _admin_activo() else "sin token",
              TIER1_HOURS, TIER2_HOURS, TIER3_HOURS, ANALYSIS_DB,
              "on" if (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID) else "off",
              DAILY_SUMMARY_HOUR)
