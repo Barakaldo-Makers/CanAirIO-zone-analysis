@@ -304,6 +304,35 @@ METRICS = {
     "db":   {"label": "Ruido (dB)",    "range": (0, 140)},
 }
 
+# ── Textos en inglés para la web (1.11.0) ───────────────────────────────────
+# La web tiene botón ES/EN. Cada frase que el motor publica en state.json
+# lleva al lado su versión inglesa en un campo «<campo>_en»; si falta (un
+# state.json anterior, o el informe del LLM), la web cae al español. Las
+# frases se redactan aquí, en el motor, con los mismos números: la web no
+# traduce frases del motor. Telegram y los registros siguen en español.
+_LABEL_EN = {"tmp": "Temperature (°C)", "hum": "Humidity (%)",
+             "prs": "Pressure (hPa)", "db": "Noise (dB)"}
+for _m, _en in _LABEL_EN.items():
+    METRICS[_m]["label_en"] = _en
+
+
+def _etq(m, en=False):
+    """Etiqueta de la métrica (con unidades) en español o en inglés."""
+    info = METRICS.get(m, {})
+    if en:
+        return info.get("label_en") or info.get("label", m)
+    return info.get("label", m)
+
+
+_TENDENCIA_EN = {"creciente": "increasing", "decreciente": "decreasing",
+                 "estable": "stable"}
+_NIVEL_EN = {"warning": "warning", "critical": "critical"}
+
+
+def rumbo_en(txt):
+    """Rumbo de la rosa de 16 en inglés: la O (oeste) pasa a W."""
+    return txt.translate(str.maketrans("O", "W")) if txt else txt
+
 # Masas molares (g/mol) de los gases que el sensor reporta en ppm.
 # factor_unidad: 1000 -> µg/m³ ; 1 -> mg/m³ (para CO).
 GAS_CONVERSION = {
@@ -1730,6 +1759,30 @@ _WMO = {
     99: ("Tormenta con granizo fuerte","⛈️"),
 }
 
+_WMO_EN = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Depositing rime fog",
+    51: "Light drizzle", 53: "Moderate drizzle", 55: "Dense drizzle",
+    61: "Light rain", 63: "Moderate rain", 65: "Heavy rain",
+    66: "Light freezing rain", 67: "Heavy freezing rain",
+    71: "Light snowfall", 73: "Moderate snowfall", 75: "Heavy snowfall",
+    77: "Snow grains", 80: "Light showers", 81: "Moderate showers",
+    82: "Violent showers", 85: "Snow showers", 86: "Heavy snow showers",
+    95: "Thunderstorm", 96: "Thunderstorm with hail",
+    99: "Thunderstorm with heavy hail",
+}
+# la BD guarda la descripción en español: al publicar se busca su código
+_WMO_ES_EN = {es: _WMO_EN[c] for c, (es, _i) in _WMO.items()}
+_WMO_ES_EN["Desconocido"] = "Unknown"
+
+
+def weather_desc_en(desc_es):
+    """Descripción del tiempo en inglés a partir de la española guardada."""
+    if not desc_es:
+        return None
+    return _WMO_ES_EN.get(desc_es)
+
+
 def weathercode_desc(code):
     if code is None:
         return None
@@ -2539,6 +2592,7 @@ def cross_sensor_validation(geo3, hours):
     vecinos = _vecinos(pos, participantes)
     sensors_out = {}
     notes = []
+    notes_en = []
     for m in evaluated:
         macs = metric_sensors[m]
         for mac in macs:
@@ -2600,16 +2654,24 @@ def cross_sensor_validation(geo3, hours):
             s["detail"][m] = det
             if label == "divergente":
                 lbl = METRICS.get(m, {}).get("label", m)
+                lbl_en = _etq(m, en=True)
                 if m in LOG_METRICS:
                     notes.append(f"{s['name']}: {lbl} divergente del consenso "
                                  f"local ({det.get('dif_db'):+} dB, "
                                  f"rho={det.get('rho_consenso')})")
+                    notes_en.append(f"{s['name']}: {lbl_en} diverges from the "
+                                    f"local consensus ({det.get('dif_db'):+} dB, "
+                                    f"rho={det.get('rho_consenso')})")
                 else:
                     notes.append(f"{s['name']}: {lbl} divergente del consenso "
                                  f"local (rho={det.get('rho_consenso')}, "
                                  f"sesgo {det.get('bias_pct')}%)")
+                    notes_en.append(f"{s['name']}: {lbl_en} diverges from the "
+                                    f"local consensus (rho={det.get('rho_consenso')}, "
+                                    f"bias {det.get('bias_pct')}%)")
     out = {"metrics_evaluated": evaluated, "min_sensors": CROSS_MIN_SENSORS,
            "sensors": sensors_out, "notes": notes or None,
+           "notes_en": notes_en or None,
            "excluded": _cross_excluded(data, sensors_out, names) or None}
     if sin_pos:
         # solo si hay alguno: con todas las posiciones bien, la salida es la
@@ -2716,6 +2778,7 @@ def pollution_rose(geo3, hours, series_clean, metrics=("pm25", "pm10"),
         return None
     rose = {}
     note = None
+    note_en = None
     for m in metrics:
         if m not in series_clean:
             continue
@@ -2759,8 +2822,13 @@ def pollution_rose(geo3, hours, series_clean, metrics=("pm25", "pm10"),
                         f"{top[0]} ({top[1]['mean']} de media en "
                         f"{top[1]['n']} h, frente a {round(overall,1)} "
                         f"del conjunto): posible fuente en esa dirección.")
+                note_en = (f"{_etq(mkey, en=True)} notably higher with wind "
+                           f"from the {rumbo_en(top[0])} ({top[1]['mean']} "
+                           f"on average over {top[1]['n']} h, against "
+                           f"{round(overall,1)} overall): possible source in "
+                           f"that direction.")
     return {"sectors": rose, "calm_threshold_kmh": ROSE_CALM_KMH,
-            "note": note}
+            "note": note, "note_en": note_en}
 
 
 # ── Rosas de frecuencia para la web ─────────────────────────────────────────
@@ -2976,11 +3044,17 @@ CAQI_LEVELS = [
     (50, 800, "muy alto",  "#E8416F"),
 ]
 
+CAQI_EN = {"muy bajo": "very low", "bajo": "low", "medio": "medium",
+           "alto": "high", "muy alto": "very high"}
+
+
 def _caqi_label(val_pm25):
     for lo, hi, label, color in CAQI_LEVELS:
         if lo <= val_pm25 < hi:
-            return {"value": round(val_pm25, 1), "label": label, "color": color}
-    return {"value": round(val_pm25, 1), "label": "muy alto", "color": "#E8416F"}
+            return {"value": round(val_pm25, 1), "label": label,
+                    "label_en": CAQI_EN[label], "color": color}
+    return {"value": round(val_pm25, 1), "label": "muy alto",
+            "label_en": CAQI_EN["muy alto"], "color": "#E8416F"}
 
 def compute_caqi(stats_by_metric):
     """P2.2: CAQI basado en la media de 24h de PM2.5 (y PM10 como referencia)."""
@@ -3108,6 +3182,8 @@ def env_correlations(series_clean, wind_data):
                 "n": len(rain_pairs),
                 "note": ("lluvia lava PM (normal)" if rho < -0.2
                          else "sin efecto de lavado claro"),
+                "note_en": ("rain washes out PM (normal)" if rho < -0.2
+                            else "no clear washout effect"),
             }
     if len(p_vals) >= 12:
         # tendencia de presión: diferencia entre hora actual y 3h antes
@@ -3127,6 +3203,8 @@ def env_correlations(series_clean, wind_data):
                     "n": len(pres_trend),
                     "note": ("presion subiendo acumula PM" if rho2 > 0.2
                              else "sin efecto claro de presion"),
+                    "note_en": ("rising pressure accumulates PM" if rho2 > 0.2
+                                else "no clear pressure effect"),
                 }
     return out or None
 
@@ -3254,11 +3332,19 @@ def zone_statistics(geo3, hours, mac=None):
                         f"el sensor lee ~{med:g} {METRICS[m]['label']}, {lado} "
                         f"del rango físico {lo}-{hi}: se descarta todo. "
                         f"Revisa calibración o conversión de unidades.")
+                    det["note_en"] = (
+                        f"the sensor reads ~{med:g} {_etq(m, en=True)}, "
+                        f"{'above' if med > hi else 'below'} the physical range "
+                        f"{lo}-{hi}: all of it is discarded. Check the "
+                        f"calibration or the unit conversion.")
                 else:
                     det["reason"] = "pocos_datos_tras_limpieza"
                     det["note"] = (
                         f"solo {len(vc)} puntos válidos de {n_raw}: hacen falta "
                         f"6 para analizar.")
+                    det["note_en"] = (
+                        f"only {len(vc)} valid points out of {n_raw}: 6 are "
+                        f"needed for the analysis.")
             else:
                 det["reason"] = "sin_datos"
             discarded[m] = det
@@ -3408,6 +3494,9 @@ def zone_statistics(geo3, hours, mac=None):
                 entry["malm_note"] = (
                     "formula EPA (k=0.52, HR>=80%)" if (rh_last or 0) >= 80
                     else "formula EPA (k=0.24, HR<80%)")
+                entry["malm_note_en"] = (
+                    "EPA formula (k=0.52, RH>=80%)" if (rh_last or 0) >= 80
+                    else "EPA formula (k=0.24, RH<80%)")
             # modelo lineal ajustado contra referencia (si hay datos suficientes)
             model = humidity_pm_model(series_clean, ref_map, m)
             if model:
@@ -3452,6 +3541,8 @@ def zone_statistics(geo3, hours, mac=None):
             entry["applied_value"] = entry.get("corrected_last")
             entry["applied_source"] = src
             entry["applied_note"] = f"factor x{factor} contra cabina oficial ({src})"
+            entry["applied_note_en"] = (
+                f"factor x{factor} against the official station ({src})")
         elif malm is not None:
             entry["applied"] = "malm_humedad"
             entry["applied_factor"] = None
@@ -3459,10 +3550,14 @@ def zone_statistics(geo3, hours, mac=None):
             entry["applied_source"] = "formula EPA/Malm"
             entry["applied_note"] = (
                 f"sin cabina oficial cerca: {entry.get('malm_note','formula EPA')}")
+            entry["applied_note_en"] = (
+                f"no official station nearby: "
+                f"{entry.get('malm_note_en', 'EPA formula')}")
         else:
             entry["applied"] = None
             entry["applied_value"] = None
             entry["applied_note"] = "sin correccion disponible"
+            entry["applied_note_en"] = "no correction available"
         # ¿coincide Malm en el sentido con lo que dice la cabina?
         if malm is not None and raw:
             entry["malm_applied"] = (entry["applied"] == "malm_humedad")
@@ -3474,6 +3569,10 @@ def zone_statistics(geo3, hours, mac=None):
                     entry["malm_conflict_note"] = (
                         "la formula de humedad apunta al lado contrario que la "
                         "cabina: la humedad no explica el sesgo de este sensor")
+                    entry["malm_conflict_note_en"] = (
+                        "the humidity formula points the opposite way to the "
+                        "official station: humidity does not explain this "
+                        "sensor's bias")
     # recalcula alertas descartando metricas marcadas como no fiables.
     # series_recent y prev_alerts NO se pasaban, asi que la persistencia y la
     # histeresis de P1.3 eran codigo muerto: el 'if series_recent and ...' nunca
@@ -3591,19 +3690,27 @@ def rules_summary(zs, weather):
     for a in zs["alerts"]:
         m = a["parameter"]
         label = METRICS.get(m, {}).get("label", m)
+        label_en = _etq(m, en=True)
+        nivel_en = _NIVEL_EN.get(a["level"], a["level"])
         if a.get("hysteresis"):
             # Sin esto el mensaje decía «72,16 supera el umbral (80)»: el
             # estado era correcto (histéresis), pero la frase, falsa.
             msg = (f"{label} en {a['value']}: ya está por debajo del umbral "
                    f"{a['level']} ({a['threshold']}), pero el aviso sigue "
                    f"activo hasta que baje de {a['exit_below']} (histéresis).")
+            msg_en = (f"{label_en} at {a['value']}: already below the "
+                      f"{nivel_en} threshold ({a['threshold']}), but the alert "
+                      f"stays active until it drops below {a['exit_below']} "
+                      f"(hysteresis).")
         else:
             msg = (f"{label} en {a['value']} supera el umbral "
                    f"{a['level']} ({a['threshold']}).")
+            msg_en = (f"{label_en} at {a['value']} exceeds the {nivel_en} "
+                      f"threshold ({a['threshold']}).")
         alerts.append({
             "parameter": m, "value": a["value"], "level": a["level"],
             "confidence": a.get("confidence", "sin_referencia"),
-            "message": msg})
+            "message": msg, "message_en": msg_en})
     status = ("critical" if any(a["level"] == "critical" for a in alerts)
               else "warning" if alerts else "ok")
     # nota sobre fiabilidad: distingue no_fiable (excluidos) de dudoso (cautela)
@@ -3611,6 +3718,10 @@ def rules_summary(zs, weather):
                     for m, c in conf.items() if c.get("label") == "no_fiable"]
     doubtful = [METRICS.get(m, {}).get("label", m)
                 for m, c in conf.items() if c.get("label") == "dudoso"]
+    not_reliable_en = [_etq(m, en=True) for m, c in conf.items()
+                       if c.get("label") == "no_fiable"]
+    doubtful_en = [_etq(m, en=True) for m, c in conf.items()
+                   if c.get("label") == "dudoso"]
 
     sig = [(m, s) for m, s in zs["metrics"].items()
            if s.get("p_value") is not None and s["p_value"] < 0.05
@@ -3620,37 +3731,55 @@ def rules_summary(zs, weather):
                   f"({s['slope_per_hour']:+.3f}/h, p={s['p_value']})"
                   for m, s in sig]
         trend_txt = "Tendencias significativas: " + "; ".join(partes) + "."
+        partes_en = [f"{_etq(m, en=True)} {_TENDENCIA_EN.get(s['trend'], s['trend'])} "
+                     f"({s['slope_per_hour']:+.3f}/h, p={s['p_value']})"
+                     for m, s in sig]
+        trend_en = "Significant trends: " + "; ".join(partes_en) + "."
     else:
         trend_txt = "Sin tendencias estadisticamente significativas en la ventana."
+        trend_en = "No statistically significant trends in the window."
 
     pred = []
+    pred_en = []
     pm = zs["metrics"].get("pm25") or zs["metrics"].get("pm10")
     w12 = (weather or {}).get("next12h") or {}
     wind12 = w12.get("wind_mean_kmh")
     rain12 = w12.get("precip_total_mm")
     if pm and pm["trend"] == "creciente":
         pred.append("las particulas vienen subiendo")
+        pred_en.append("particles have been rising")
     if wind12 is not None:
         if wind12 >= 15:
             pred.append(f"viento medio previsto {wind12} km/h favorece la dispersion")
+            pred_en.append(f"forecast mean wind of {wind12} km/h favours dispersion")
         elif wind12 <= 6:
             pred.append(f"viento flojo previsto ({wind12} km/h) favorece la acumulacion")
+            pred_en.append(f"light wind forecast ({wind12} km/h) favours accumulation")
         else:
             pred.append(f"viento moderado previsto ({wind12} km/h)")
+            pred_en.append(f"moderate wind forecast ({wind12} km/h)")
     if rain12 is not None and rain12 > 0.5:
         pred.append(f"lluvia prevista ({rain12} mm) ayudara a lavar particulas")
+        pred_en.append(f"forecast rain ({rain12} mm) will help wash out particles")
     prediction = ("Proximas horas: " + "; ".join(pred) + ".") if pred else \
                  "Sin datos meteorologicos para predecir."
+    prediction_en = ("Next hours: " + "; ".join(pred_en) + ".") if pred_en else \
+                    "No weather data to make a forecast."
 
     recs = []
     if status == "critical":
         recs = ["Evitar actividad fisica intensa al aire libre.",
                 "Personas sensibles: permanecer en interiores."]
+        recs_en = ["Avoid intense outdoor physical activity.",
+                   "Sensitive people: stay indoors."]
     elif status == "warning":
         recs = ["Grupos sensibles: limitar esfuerzos prolongados al aire libre.",
                 "Vigilar la evolucion en las proximas horas."]
+        recs_en = ["Sensitive groups: limit prolonged outdoor exertion.",
+                   "Keep an eye on how it evolves over the next hours."]
     else:
         recs = ["Sin restricciones: calidad del aire dentro de umbrales."]
+        recs_en = ["No restrictions: air quality within thresholds."]
 
     pm25 = zs["metrics"].get("pm25", {}).get("last_value")
     aqi = None
@@ -3667,17 +3796,26 @@ def rules_summary(zs, weather):
         if aqi is None:
             aqi = 500
     notes_parts = []
+    notes_en = []
     if not_reliable:
         notes_parts.append(
             "No fiables, excluidos de alertas (validado vs referencias): "
             + ", ".join(not_reliable))
+        notes_en.append(
+            "Unreliable, excluded from alerts (validated against references): "
+            + ", ".join(not_reliable_en))
     if doubtful:
         notes_parts.append(
             "Fiabilidad dudosa, usar con cautela: " + ", ".join(doubtful))
+        notes_en.append(
+            "Doubtful reliability, use with caution: " + ", ".join(doubtful_en))
     return {"status": status, "alerts": alerts, "trend": trend_txt,
-            "prediction_6h": prediction, "recommendations": recs,
+            "trend_en": trend_en,
+            "prediction_6h": prediction, "prediction_6h_en": prediction_en,
+            "recommendations": recs, "recommendations_en": recs_en,
             "air_quality_index": aqi, "generator": "rules",
-            "data_quality_note": ". ".join(notes_parts) if notes_parts else None}
+            "data_quality_note": ". ".join(notes_parts) if notes_parts else None,
+            "data_quality_note_en": ". ".join(notes_en) if notes_en else None}
 
 
 # ── Historico de analisis (BD separada) ─────────────────────────────────────
@@ -3704,6 +3842,15 @@ def store_analysis(result):
             "alerts_txt": "; ".join(a.get("message", a.get("parameter", ""))
                                     for a in (result.get("alerts") or []))[:500],
         }
+        # versión inglesa para la web (1.11.0); solo la escribe el informe
+        # por reglas (el del LLM no la trae y la web cae al español)
+        if result.get("trend_en") is not None:
+            fields["trend_txt_en"] = str(result.get("trend_en", ""))[:500]
+            fields["prediction_txt_en"] = str(
+                result.get("prediction_6h_en", ""))[:500]
+            fields["alerts_txt_en"] = "; ".join(
+                a.get("message_en") or a.get("message", a.get("parameter", ""))
+                for a in (result.get("alerts") or []))[:500]
         for m, s in (result.get("statistics") or {}).items():
             fields[f"{m}_last"] = float(s["last_value"])
             if s.get("p_value") is not None and s["p_value"] < 0.05:
@@ -4282,6 +4429,65 @@ def _hora_utc(t):
     return v - (v % 3600)
 
 
+CAMS_HISTORIAL_BUDGET_S = float(os.getenv("CAMS_HISTORIAL_BUDGET_S", "60"))
+
+
+def _cams_para_historial(zonas, dias, ahora=None, diag=None):
+    """
+    PM2.5 del modelo CAMS (Open-Meteo) por zona y hora UTC, para la gráfica y
+    el CSV de history.json: {geo3: {hora_utc: µg/m³}}.
+
+    Hasta la 1.10.4 la gráfica solo tenía la referencia OFICIAL (ref_history:
+    red vasca, OpenAQ, EEA). Una zona sin estación a menos de 25 km, como
+    Cali (d29), se valida contra CAMS pero no veía ninguna línea de
+    referencia. CAMS es MODELO: va en su propia serie, nunca mezclado con la
+    oficial.
+
+    Mismo punto que el análisis (_punto_ref) y la misma función que este
+    (fetch_reference), con la ventana del histórico. Open-Meteo da hasta 92
+    días hacia atrás, así que la serie sale completa desde el primer día. Se
+    guarda en caché SATCOMP_CACHE_TTL (1 h): como mucho, una petición por
+    zona y hora. No escribe nada en la BD. Solo horas que no son futuras.
+
+    Tope de tiempo CAMS_HISTORIAL_BUDGET_S (60 s): si Open-Meteo va lento o
+    no responde, las zonas que no caben se dejan para la siguiente
+    publicación (las ya pedidas salen de la caché al instante) y la web se
+    publica igual, sin la línea de CAMS en esas zonas.
+    """
+    out = {}
+    diag = {} if diag is None else diag
+    diag.update(pedidas=0, fallidas=0, aplazadas=0, segundos=0.0)
+    if not SATCOMP_ENABLED:
+        return out
+    ahora = time.time() if ahora is None else ahora
+    horas = max(24, int(dias) * 24)
+    t0 = time.monotonic()
+    for g in dict.fromkeys(z for z in zonas if z):
+        if time.monotonic() - t0 > CAMS_HISTORIAL_BUDGET_S:
+            diag["aplazadas"] += 1
+            continue
+        diag["pedidas"] += 1
+        try:
+            lat, lon = _punto_ref(g)
+            ref = fetch_reference(g, horas, lat=lat, lon=lon) or {}
+        except Exception as e:
+            log.warning("CAMS para el histórico de %s no disponible: %s", g, e)
+            diag["fallidas"] += 1
+            continue
+        serie = {}
+        for t, v in (ref.get("pm25") or {}).items():
+            k = _hora_utc(t)
+            if k is None or v is None or k > ahora:
+                continue
+            try:
+                serie[k] = round(float(v), 1)
+            except (TypeError, ValueError):
+                continue
+        out[g] = serie
+    diag["segundos"] = round(time.monotonic() - t0, 1)
+    return out
+
+
 def _load_ref_history(days, diag=None):
     """
     Serie horaria de la referencia oficial de PM2.5 por zona, desde la medida
@@ -4644,6 +4850,31 @@ def _refresca_aerosoles(zonas, ahora):
             "segundos": round(seg, 1)}
 
 
+# Motivos de «sin datos» de los aerosoles, en inglés para la web. Los que no
+# están (el texto de una excepción) se publican tal cual.
+_MOTIVOS_EN = {
+    "Open-Meteo rechazó la variable dust": "Open-Meteo rejected the dust variable",
+    "todavía no hay consulta CAMS en este punto": "no CAMS query at this point yet",
+    "la respuesta no trae la variable dust": "the response has no dust variable",
+    "sin valores hasta ahora: todos nulos": "no values so far: all null",
+    "todavía no se ha refrescado": "not refreshed yet",
+    "sin datos": "no data",
+    "sin procesar": "not processed",
+    "los componentes no tienen ninguna hora en común":
+        "the components have no hour in common",
+}
+
+
+def _motivo_en(txt):
+    if not txt:
+        return txt
+    if txt in _MOTIVOS_EN:
+        return _MOTIVOS_EN[txt]
+    if txt.startswith("sin datos de: "):
+        return "no data for: " + txt[len("sin datos de: "):]
+    return txt
+
+
 def _bloque_aerosoles_zona(g, ahora=None):
     """Lo que publica la tarjeta. Solo LEE: no llama a la NASA ni a CAMS."""
     if not AEROSOLES_ENABLED:
@@ -4661,6 +4892,9 @@ def _bloque_aerosoles_zona(g, ahora=None):
     except Exception as e:
         polvo = {"model": "CAMS via Open-Meteo", "quantity": "dust",
                  "status": "unavailable", "reason": str(e)}
+    for b in (geos, polvo):
+        if isinstance(b, dict) and b.get("reason"):
+            b["reason_en"] = _motivo_en(b["reason"])
     return {"geos_cf_aod": geos, "cams_dust_surface": polvo}
 
 
@@ -4689,6 +4923,8 @@ def publish_site():
             f'SELECT last("status_code") AS sc, last("aqi") AS aqi, '
             f'last("alerts_txt") AS al, last("trend_txt") AS tr, '
             f'last("prediction_txt") AS pred, last("pm25_last") AS pm25, '
+            f'last("alerts_txt_en") AS al_en, last("trend_txt_en") AS tr_en, '
+            f'last("prediction_txt_en") AS pred_en, '
             f'last("db_last") AS db, last("no2_last") AS no2, '
             f'last("wind_kmh") AS wind, last("wind_dir_txt") AS wdir, '
             f'last("wind_dir_deg") AS wdeg, '
@@ -4721,9 +4957,11 @@ def publish_site():
                 "pm25": p.get("pm25"), "noise_db": p.get("db"),
                 "no2": p.get("no2"), "wind_kmh": p.get("wind"),
                 "wind_dir_txt": p.get("wdir"),
+                "wind_dir_txt_en": rumbo_en(p.get("wdir")),
                 "wind_dir_deg": p.get("wdeg"),
                 "weather_now": {
                     "weather_desc":    p.get("weather_desc"),
+                    "weather_desc_en": weather_desc_en(p.get("weather_desc")),
                     "weather_icon":    p.get("weather_icon"),
                     "temperature_c":   p.get("temp_c"),
                     "cloud_cover_pct": p.get("cloud_pct"),
@@ -4734,6 +4972,10 @@ def publish_site():
                 "alerts": p.get("al") or "",
                 "trend": p.get("tr") or "",
                 "prediction": p.get("pred") or "",
+                # inglés: None si el punto es de antes de la 1.11.0 o del LLM
+                "alerts_en": p.get("al_en"),
+                "trend_en": p.get("tr_en"),
+                "prediction_en": p.get("pred_en"),
                 "confidence": {"pm25": cf("pm25c"), "pm10": cf("pm10c"),
                                "no2": cf("no2c"), "o3": cf("o3c")},
                 # rho / sesgo / n por métrica frente a la referencia de la
@@ -4761,6 +5003,11 @@ def publish_site():
         # tal como viene de InfluxDB, sin cambiar su formato.
         ref_diag = {}
         ref_hist = _load_ref_history(publisher.HISTORY_DAYS, diag=ref_diag)
+        # PM2.5 del modelo CAMS por zona y hora: serie aparte de la oficial
+        cams_diag = {}
+        cams_hist = _cams_para_historial([z.get("geo3") for z in zones],
+                                         publisher.HISTORY_DAYS, diag=cams_diag)
+        cams_cruzadas = {}
         points = []
         claves_analisis = set()
         t_invalidas = 0
@@ -4784,9 +5031,22 @@ def publish_site():
                         pt["ref_pm25"] = ref_entry.get("pm25")
                         pt["ref_source"] = ref_entry.get("source", "oficial")
                         pt["ref_n"] = ref_entry.get("n", 0)
+                    cams_v = cams_hist.get(g, {}).get(k)
+                    if cams_v is not None:
+                        pt["cams_pm25"] = cams_v
+                        cams_cruzadas[g] = cams_cruzadas.get(g, 0) + 1
                 points.append(pt)
         c.close()
         _diagnostico_ref(ref_diag, ref_hist, claves_analisis, points, t_invalidas)
+        if SATCOMP_ENABLED:
+            log.info("[cams_historial] %s · %s s%s%s", " | ".join(
+                "%s %d h del modelo, %d cruzadas" % (
+                    g, len(cams_hist.get(g) or {}), cams_cruzadas.get(g, 0))
+                for g in sorted(cams_hist)) or "ninguna zona",
+                cams_diag.get("segundos", 0),
+                " · %d con error" % cams_diag["fallidas"] if cams_diag.get("fallidas") else "",
+                " · %d aplazadas (tope %g s)" % (cams_diag["aplazadas"], CAMS_HISTORIAL_BUDGET_S)
+                if cams_diag.get("aplazadas") else "")
         # análisis individual por sensor dentro de cada zona
         nombres = _sensor_names()
         # última lectura de cada sensor: UNA lectura para todo (fichas de
@@ -4812,6 +5072,7 @@ def publish_site():
                     metrics[mkey] = {
                         "value": mstats.get("last_value"),
                         "label": units.get(mkey, METRICS.get(mkey, {}).get("label", mkey)),
+                        "label_en": _etq(mkey, en=True),
                         "trend": mstats.get("trend"),
                         "confidence": conf.get(mkey, {}).get("label"),
                     }
@@ -4825,6 +5086,12 @@ def publish_site():
                     "trend": r.get("trend", ""),
                     "prediction": r.get("prediction_6h", ""),
                     "data_quality_note": r.get("data_quality_note"),
+                    "alerts_en": ("; ".join(a.get("message_en") or a.get("message", "")
+                                            for a in r.get("alerts", []))
+                                  if r.get("trend_en") is not None else None),
+                    "trend_en": r.get("trend_en"),
+                    "prediction_en": r.get("prediction_6h_en"),
+                    "data_quality_note_en": r.get("data_quality_note_en"),
                     "pm_corrections": r.get("pm_corrections"),
                     # métricas que el sensor envía pero no se pueden analizar
                     # (ej. NH3 leyendo 1520 µg/m³, fuera del rango 0-400)
@@ -4844,6 +5111,8 @@ def publish_site():
                     cross = zst.get("cross_sensor") or {}
                     if cross.get("notes"):
                         z["peer_notes"] = " · ".join(cross["notes"])
+                        if cross.get("notes_en"):
+                            z["peer_notes_en"] = " · ".join(cross["notes_en"])
                     peer_by_mac = cross.get("sensors") or {}
                     for se in sens_list:
                         pk = peer_by_mac.get(se["mac"])
@@ -4852,6 +5121,8 @@ def publish_site():
                     rose = zst.get("pollution_rose") or {}
                     if rose.get("note"):
                         z["rose_note"] = rose["note"]
+                        if rose.get("note_en"):
+                            z["rose_note_en"] = rose["note_en"]
                     # nuevos campos P2.2, P2.3, P2.5
                     if zst.get("caqi"):
                         z["caqi"] = zst["caqi"]

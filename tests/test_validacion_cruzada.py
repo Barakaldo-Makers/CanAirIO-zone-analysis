@@ -286,10 +286,17 @@ def escenario(sensores, H=48, huecos=0.0, semilla=1):
     ESC.update(series=series, geo=geo, ahora=AHORA)
 
 
+NOTAS_EN = []      # (notas en español, notas en inglés) de cada salida nueva
+
+
 def corre(func, geo3="zzz", hours=48):
     CUENTA.clear()
     CONSULTAS_POS.clear()
     out = func(geo3, hours)
+    # la versión de referencia es anterior a las notas en inglés (1.11.0):
+    # se comparan aparte, al final
+    if isinstance(out, dict) and "notes_en" in out:
+        NOTAS_EN.append((out.get("notes"), out.pop("notes_en")))
     return out, dict(CUENTA)
 
 
@@ -476,6 +483,16 @@ check("D13 con huecos y menos de 2 vecinos por hora: 'sin_pares', igual que "
       "antes", nuevo == viejo and all(
           set(s["labels"].values()) == {"sin_pares"} for s in nuevo["sensors"].values()),
       str({k: v["labels"] for k, v in nuevo["sensors"].items()}))
+
+print("== E. notas en inglés (1.11.0) ==")
+con = [(es, en) for es, en in NOTAS_EN if es]
+check("E1 cada salida con notas trae las mismas en inglés",
+      con and all(en and len(en) == len(es) for es, en in con), NOTAS_EN[:2])
+check("E2 y sin notas en español, tampoco en inglés",
+      all(en is None for es, en in NOTAS_EN if not es))
+check("E3 en inglés: «diverges from the local consensus»",
+      all("diverges from the local consensus" in x for _, en in con for x in en),
+      con[:1])
 
 print()
 if FALLOS:

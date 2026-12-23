@@ -133,6 +133,8 @@ services:
       # ── Validación CAMS/Copernicus ────────────────────────────────
       - SATCOMP_ENABLED=1
       - SATCOMP_CACHE_TTL=3600
+      # tope de tiempo para pedir el PM2.5 de CAMS del histórico al publicar
+      - CAMS_HISTORIAL_BUDGET_S=60
 
       # ── Referencia oficial: zonas donde se intenta ────────────────
       # Vacío = AUTOMÁTICO en todas las zonas; cada fuente decide si cubre

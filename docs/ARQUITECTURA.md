@@ -80,7 +80,7 @@ de este repositorio. El resto pertenece al despliegue completo original.
 |---|---|---|
 | `canairio` | `fixed_stations_01` | Datos crudos replicados de CanAirIO (~26M+ puntos) |
 | `canairio` | `_sync_state` | Checkpoint de progreso del sincronizador |
-| `analysis` | `zone_analysis` | Histórico de cada análisis (estado, AQI, meteo, confianza) |
+| `analysis` | `zone_analysis` | Histórico de cada análisis (estado, AQI, meteo, confianza). Textos de la zona en español y, desde la 1.11.0, en inglés (`alerts_txt_en`, `trend_txt_en`, `prediction_txt_en`) |
 | `analysis` | `pm_factor_history` | Deriva semanal del factor de corrección PM. Tags `geo3`, `basis` (CAMS o proveedor oficial), `mac` (`zona` o la del sensor) |
 | `analysis` | `ref_history` | Referencia oficial horaria. Tags `geo3`, `provider`; `mac` solo en la serie de un sensor (1.9.0). La de la zona va sin `mac` |
 | `analysis` | `esod_history` | Valor horario por zona/sensor, métrica y hora del día. Lo lee el detector ESOD |
@@ -290,6 +290,13 @@ ciclos omitidos desde el arranque 0
   (cuántos proveedores tenían dato; si hay más de uno manda el orden de la
   cadena: red vasca → OpenAQ → EEA). El cruce es por zona y hora UTC
   (`_hora_utc()`), no por el texto de la fecha.
+  Desde la 1.10.5, `cams_pm25`: el PM2.5 que estima el modelo CAMS en esa
+  zona y hora (`_cams_para_historial()`). Se pide al publicar con
+  `fetch_reference()` en el punto del análisis, con la ventana del
+  histórico y la caché de `SATCOMP_CACHE_TTL` (una petición por zona y hora
+  como mucho), con un tope de `CAMS_HISTORIAL_BUDGET_S` (60 s). No se guarda
+  en la BD y no se mezcla con `ref_pm25`. El log lo resume en la línea
+  `[cams_historial]`.
 - **`sensors.json`** — todos los sensores con posición (lat/lon del geohash fino),
   últimas lecturas, flags de fuera de rango y timestamp real por sensor.
 
@@ -310,8 +317,12 @@ evolución y tabla global de sensores con búsqueda y orden.
   mediana de nodo/oficial y la correlación de Spearman de los 30 días.
 - Si un pico aplasta la escala, el eje se corta en 1,5 × p99 y la nota lo
   avisa.
+- El modelo CAMS (`cams_pm25`, 1.10.5) va en otra línea, gris y punteada.
+  En las zonas sin estación oficial se ve de entrada y la nota da la mediana
+  de nodo/CAMS y la Spearman. En las zonas con estación sale oculta (se
+  activa en la leyenda).
 - El CSV del histórico de zona (`dlCsv`) lleva las columnas `t, geo3, aqi,
-  pm25, noise_db, status, ref_pm25, ref_source, ref_n`.
+  pm25, noise_db, status, ref_pm25, ref_source, ref_n, cams_pm25`.
 
 ### Rosas de la web (1.7.0)
 
@@ -350,6 +361,27 @@ ventanas {"7d": {...}, "30d": {...}}, cada una con
 - Colores del ICA: los del MITECO (azul 56,162,206 · verde 50,161,94 ·
   amarillo 241,229,73 · rojo 200,52,65 · granate 110,22,29 · morado
   162,91,164). Beaufort: azules secuenciales.
+
+### La web en dos idiomas (1.11.0)
+
+- **Un solo `index.html`, con selector ES/EN.** Son dos enlaces `?lang=`.
+  - Orden: lo que diga `?lang=`, lo elegido la última vez (`localStorage`) y
+    el idioma del navegador. Español, euskera, catalán o gallego abren en
+    español; cualquier otro, en inglés.
+- **Textos de la web:**
+  - Los fijos del HTML llevan `data-i18n`: el español está en el HTML y el
+    inglés en `I18N_EN`.
+  - Los del código, con `T(es, en)`: los dos idiomas juntos, para que un
+    cambio se haga en los dos a la vez.
+- **Frases del motor:** cada campo de texto de `state.json` lleva su
+  `<campo>_en`, redactado en el motor con las mismas cifras. La web los usa
+  con `tx(obj, campo)` y cae al español si faltan.
+  - Las frases de la zona (alertas, tendencia, predicción) salen de
+    `zone_analysis`, así que el inglés se guarda allí también.
+  - El tiempo (WMO), el rumbo (O → W), las etiquetas CAQI y los motivos de
+    los aerosoles son tablas cerradas y se traducen al publicar.
+- **Fuera de la traducción:** Telegram, el log y los diagnósticos siguen en
+  español, y los nombres de columna de los CSV no se traducen.
 
 ### Aerosoles: contexto de modelo (1.10.0)
 
@@ -418,6 +450,9 @@ cams_dust_surface {model "CAMS via Open-Meteo", quantity "dust",
   fijo, nunca los del AQI ni los del ICA.
 - La etiqueta es «hora actual» solo si la hora de validez es la actual; si
   no, «última hora modelada».
+- El polvo de CAMS es polvo mineral del desierto, no el PM2.5 total. Por
+  debajo de 1 µg/m³ la tarjeta dice «no apreciable» (el valor, en el
+  tooltip); por encima, el número.
 
 ---
 

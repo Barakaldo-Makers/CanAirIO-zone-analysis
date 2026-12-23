@@ -3,6 +3,110 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico.
 
+## [1.11.0] — 2026-12-23
+
+La web en inglés. Un solo `index.html` con selector ES/EN, y el motor
+publica en `state.json` cada frase también en inglés.
+
+### Añadido
+- **Textos en inglés en `state.json`.** Cada frase lleva al lado un campo
+  `<campo>_en`, redactado en el motor con los mismos números que el español.
+  La web no traduce frases del motor.
+  - Zona: `alerts_en`, `trend_en`, `prediction_en`, `peer_notes_en`,
+    `rose_note_en`, `wind_dir_txt_en` (la O pasa a W) y
+    `weather_now.weather_desc_en` (tabla WMO en inglés).
+  - Sensor: `alerts_en`, `trend_en`, `prediction_en`,
+    `data_quality_note_en` y `metrics.<m>.label_en`.
+    `pm_corrections.<m>.applied_note_en`, `malm_note_en` y
+    `malm_conflict_note_en`; `discarded_metrics.<m>.note_en`.
+  - `caqi.<m>.label_en`, `env_correlations.<x>.note_en` y, en los
+    aerosoles, `reason_en`.
+  - Si falta un `_en` (un `state.json` anterior o el informe del LLM), la web
+    cae al español.
+- **Tres campos nuevos de texto en `zone_analysis`:** `alerts_txt_en`,
+  `trend_txt_en` y `prediction_txt_en`. Las frases de la zona que publica la
+  web se leen de la BD (`last()` de las últimas 6 h), igual que las
+  españolas. Son tres textos cortos más por zona y ciclo; no cambia nada más
+  de la BD. Hasta el primer ciclo con la 1.11.0, las frases de la zona salen
+  en español también en la versión inglesa.
+- `rules_summary()` devuelve además `trend_en`, `prediction_6h_en`,
+  `recommendations_en`, `data_quality_note_en` y `message_en` en cada alerta.
+- Etiquetas inglesas para las métricas con palabras (`tmp`, `hum`, `prs`,
+  `db`: `METRICS[m]["label_en"]`) y la función `_etq(m, en)`.
+- `tests/test_ingles.py`: informe por reglas en los dos idiomas con las
+  mismas cifras, tablas cerradas (WMO, rumbos, CAQI), notas de rosa y
+  correlaciones, `store_analysis` y `publish_site`.
+
+### Sin cambios
+- Telegram, el log y los endpoints de diagnóstico siguen en español.
+- Los nombres de columna de los CSV no se traducen: son datos.
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **Selector ES / EN en la cabecera.** Son dos enlaces `?lang=es` y
+  `?lang=en`, así que una versión se puede enlazar.
+  - El idioma elegido se recuerda en el navegador.
+  - Sin elección previa, manda el idioma del navegador: español, euskera,
+    catalán o gallego abren en español; cualquier otro, en inglés.
+- **Un solo archivo para los dos idiomas.**
+  - Los textos fijos del HTML llevan `data-i18n`: el español sigue en el
+    HTML y el inglés va en `I18N_EN`.
+  - En el código, `T(es, en)` pone los dos textos juntos (no se llama `L`
+    porque `L` es Leaflet).
+  - `tx(obj, campo)` usa el `_en` del motor si viene.
+- **Números y fechas con el formato de cada idioma:** `es-ES` en español y
+  `en-GB` en inglés, también en los ejes de Chart.js.
+- **Rosas:**
+  - Los rumbos pasan a inglés (O → W).
+  - En inglés, las categorías llevan los nombres del Índice Europeo de
+    Calidad del Aire de la EEA (Good, Fair, Moderate, Poor, Very poor,
+    Extremely poor), del que el ICA es la traducción.
+  - Las clases Beaufort llevan sus nombres ingleses.
+- **Corregido, también en español:** la fiabilidad salía como `no_fiable`
+  (el código interno) en la tarjeta y en los tooltips. Ahora dice
+  «no fiable».
+
+## [1.10.5] — 2026-12-23
+
+El PM2.5 del modelo CAMS, en la gráfica y en el CSV. Hasta ahora la gráfica
+solo tenía la referencia oficial (red vasca, OpenAQ, EEA). Una zona sin
+estación a menos de 25 km, como Cali (`d29`), se valida contra CAMS pero no
+veía ninguna línea de referencia.
+
+### Añadido
+- **`cams_pm25` en `history.json`.** Es el PM2.5 que estima CAMS (Open-Meteo)
+  en cada zona y hora UTC.
+  - Se pide en el mismo punto que el análisis (`_punto_ref`) y con la misma
+    función (`fetch_reference`), con la ventana del histórico (30 días).
+    Open-Meteo da hasta 92 días hacia atrás, así que la serie sale completa
+    desde la primera publicación.
+  - Caché de `SATCOMP_CACHE_TTL` (1 h): como mucho, una petición por zona y
+    hora.
+  - No escribe nada en la BD. Solo horas que no son futuras, con 1 decimal.
+    Con `SATCOMP_ENABLED=0` no se pide.
+  - Tope de tiempo `CAMS_HISTORIAL_BUDGET_S` (60 s). Si Open-Meteo va lento,
+    las zonas que no caben se dejan para la siguiente publicación y la web
+    se publica igual. Una zona que falla no para a las demás.
+  - Va aparte de `ref_pm25`: un modelo no se mezcla con una medida.
+- **Línea `[cams_historial]` en el log de cada publicación**: horas del
+  modelo y horas cruzadas por zona, segundos, y zonas con error o aplazadas
+  si las hay.
+
+### Web (repo `CanAirIO-analysis`, `index.html`)
+- **Serie «PM2.5 CAMS (modelo)» en la gráfica de PM2.5**: gris y punteada,
+  más fina que la oficial (oscura y discontinua), para que no se confunda
+  con una medida.
+  - En las zonas sin estación oficial se ve desde el principio y entra en el
+    corte del eje.
+  - En las zonas con estación sale oculta: se activa pulsando su nombre en la
+    leyenda, y la nota lo dice.
+- **Nota bajo la gráfica en las zonas sin estación oficial**: horas con dato
+  del modelo y, en las horas con los dos datos, mediana de nodo/CAMS y
+  correlación de Spearman (mínimo 12 pares, 30 días, sin corregir). Dice que
+  CAMS es un modelo de ~11 km en Europa y ~45 km fuera, que orienta pero no
+  mide.
+- **Columna `cams_pm25` en el CSV** del histórico de zona.
+- Con un `history.json` anterior (sin `cams_pm25`) todo queda como estaba.
+
 ## [1.10.4] — 2026-12-21
 
 Segunda auditoría externa del 21-dic, sobre el motor `7985a05` y el visor
@@ -46,6 +150,17 @@ Segunda auditoría externa del 21-dic, sobre el motor `7985a05` y el visor
   - «<1» en PM, que el sensor da en enteros;
   - «≈0» en gases;
   - «<0.1» para una media positiva muy pequeña.
+- **El polvo de CAMS se presenta como lo que es: polvo desértico.**
+  - **El problema:** la tarjeta ponía «0,0 µg/m³» todos los días, y se leía
+    como un fallo. La variable `dust` es polvo mineral del desierto (calima,
+    intrusiones saharianas), no el PM2.5 total, y fuera de los episodios vale
+    prácticamente 0. GEOS-CF coincide: el 21-dic el polvo era el 0,3–1,5 % del
+    AOD en las cuatro zonas.
+  - **Ahora:** la línea se titula «Polvo desértico cerca del suelo». Por
+    debajo de 1 µg/m³ dice «no apreciable» y el valor exacto queda en el
+    tooltip; el número solo aparece cuando hay algo que contar.
+  - La nota explica también que la NASA publica su análisis un día entero de
+    golpe.
 
 ### Añadido
 - Pruebas: sección D de `test_auditoria.py`.
